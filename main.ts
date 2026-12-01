@@ -20,9 +20,9 @@ process.umask(0o022);
 const here = fileURLToPath(new URL('.', import.meta.url));
 const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-mkdirSync(outDir, { recursive: true });
+mkdirSync(outDir, { recursive: true, mode: 0o755 });
 cpSync(join(here, 'game'), join(outDir, 'game'), { recursive: true });
-mkdirSync(join(outDir, 'screenshots'), { recursive: true });
+mkdirSync(join(outDir, 'screenshots'), { recursive: true, mode: 0o755 });
 const shotsHere = join(here, 'screenshots');
 if (existsSync(shotsHere)) {
   cpSync(shotsHere, join(outDir, 'screenshots'), { recursive: true });
@@ -38,13 +38,34 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 
-// Make the whole output tree world-readable: directories 0755, files 0644.
+// Make everything inside the output tree world-readable: directories 0755,
+// files 0644. The output root itself is never touched — in the grader it is
+// a mount point owned by another user, so chmod-ing it would fail with
+// EPERM. Every chmod here is best-effort: a single failure must never abort
+// the hand-in, and directories we create already carry mode 0755.
+function tryChmod(path: string, mode: number): void {
+  try {
+    chmodSync(path, mode);
+  } catch {
+    // Best effort only: leave the entry as copied and keep going.
+  }
+}
+
 function openTree(dir: string): void {
-  chmodSync(dir, 0o755);
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) openTree(path);
-    else if (entry.isFile()) chmodSync(path, 0o644);
+    if (entry.isDirectory()) {
+      tryChmod(path, 0o755);
+      openTree(path);
+    } else if (entry.isFile()) {
+      tryChmod(path, 0o644);
+    }
   }
 }
 
