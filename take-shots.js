@@ -1,81 +1,156 @@
-// EMBERCORE — screenshots + play-test with Playwright's bundled Chromium headless shell.
-// 1) Reads shots.json, waits for window.__shotReady on each staged scene, saves a JPEG
-//    (quality 85) into screenshots/ and checks the 256 KiB cap.
-// 2) Play-tests the live game: starts it, flies, fires, pauses and resumes — and reports
-//    any console or page error.
-const { chromium } = require('/home/hatch/workspace/makefun/card-game-shots/node_modules/playwright');
+// Screenshot runner for EMBERCORE. Serves game/ on a local port, opens each
+// staged scene from shots.json in headless Chromium, waits for the game to
+// flag window.__shotReady, and saves a 1280x720 JPEG per scene into
+// screenshots/. Fails loudly on console/page errors or oversized files.
+//
+// Run: node take-shots.js
+
 const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
 const path = require('node:path');
+const Module = require('node:module');
 
-const GAME_URL = 'http://localhost:8080/index.html';
-const REPO = '/home/hatch/workspace/makefun/makefun-arcade-game-r2';
-const SHOTS = JSON.parse(fs.readFileSync(path.join(REPO, 'shots.json'), 'utf8'));
+const repoDir = __dirname;
+const gameDir = path.join(repoDir, 'game');
+const shotsDir = path.join(repoDir, 'screenshots');
+const PORT = 8931;
+const MAX_BYTES = 262144;
 
-(async () => {
-  const browser = await chromium.launch({
-    args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
-  });
-  const errors = [];
-  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
-  page.on('console', (m) => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
-  page.on('pageerror', (e) => errors.push('pageerror: ' + String(e)));
-  page.on('requestfailed', (r) => errors.push('requestfailed: ' + r.url() + ' ' + (r.failure() || {}).errorText));
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+};
 
-  // --- screenshots ---
-  for (const shot of SHOTS) {
-    const url = `${GAME_URL}${shot.query}`;
-    await page.goto(url, { waitUntil: 'load' });
-    try {
-      await page.waitForFunction(() => window.__shotReady === true, null, { timeout: 30000 });
-    } catch (e) {
-      console.log(`TIMEOUT waiting for __shotReady on ${shot.name}`);
+function startServer() {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    let pathname = decodeURIComponent(url.pathname);
+    if (pathname === '/') pathname = '/index.html';
+    const filePath = path.resolve(path.join(gameDir, pathname));
+    if (!filePath.startsWith(gameDir + path.sep) && filePath !== gameDir) {
+      res.writeHead(403);
+      res.end('forbidden');
+      return;
     }
-    await page.waitForTimeout(300);
-    const out = path.join(REPO, 'screenshots', shot.name);
-    await page.screenshot({ path: out, type: 'jpeg', quality: 85 });
-    const size = fs.statSync(out).size;
-    console.log(`${shot.name}: ${size} bytes${size > 262144 ? '  *** OVER 256 KiB ***' : ''}`);
-  }
-
-  // --- play-test ---
-  await page.goto(GAME_URL, { waitUntil: 'load' });
-  await page.waitForTimeout(600);
-  await page.mouse.move(640, 300);
-  await page.mouse.down(); // click to start + fire
-  await page.waitForTimeout(400);
-  await page.keyboard.down('KeyW');
-  await page.waitForTimeout(700);
-  await page.keyboard.down('KeyD');
-  await page.waitForTimeout(700);
-  await page.keyboard.up('KeyW');
-  await page.mouse.move(900, 200);
-  await page.waitForTimeout(900);
-  await page.keyboard.up('KeyD');
-  await page.keyboard.down('KeyA');
-  await page.waitForTimeout(600);
-  await page.keyboard.up('KeyA');
-  await page.mouse.up();
-  await page.keyboard.press('KeyP'); // pause
-  await page.waitForTimeout(300);
-  await page.keyboard.press('KeyP'); // resume
-  await page.keyboard.press('KeyM'); // mute toggle
-  await page.mouse.down();
-  await page.waitForTimeout(1500);
-  await page.mouse.up();
-  await page.screenshot({ path: '/tmp/arcade-playtest.jpg', type: 'jpeg', quality: 85 });
-  const state = await page.evaluate(() => {
-    const c = document.getElementById('game');
-    const status = document.getElementById('status');
-    return { canvas: !!c, w: c ? c.width : 0, h: c ? c.height : 0, status: status ? status.textContent : '' };
+    fs.readFile(filePath, (err, body) => {
+      if (err) {
+        res.writeHead(404);
+        res.end('not found');
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': MIME[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream',
+        'Cache-Control': 'no-store',
+      });
+      res.end(body);
+    });
   });
-  console.log('play-test state:', JSON.stringify(state));
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(PORT, '127.0.0.1', () => resolve(server));
+  });
+}
 
-  await browser.close();
-  if (errors.length) {
-    console.log(`ERRORS (${errors.length}):`);
-    errors.forEach((e) => console.log('  ' + e));
-    process.exit(1);
+function loadPlaywrightCore() {
+  const req = Module.createRequire(__filename);
+  const searchPaths = [
+    repoDir,
+    path.join(os.homedir(), 'workspace', 'makefun', 'card-game-shots'),
+    path.join(os.homedir(), 'workspace', 'makefun'),
+    '/tmp',
+  ];
+  for (const id of ['playwright-core', 'playwright']) {
+    try {
+      const resolved = req.resolve(id, { paths: searchPaths });
+      return req(resolved);
+    } catch {
+      // try the next candidate
+    }
   }
-  console.log('play-test: zero console/page/request errors');
-  console.log('done');
-})().catch((e) => { console.error(e); process.exit(1); });
+  throw new Error('playwright-core not found; install it or adjust searchPaths in take-shots.js');
+}
+
+function findChromium() {
+  const cacheDir = path.join(os.homedir(), '.cache', 'ms-playwright');
+  const wanted = new Set(['chrome-headless-shell', 'headless_shell', 'chrome']);
+  const stack = [cacheDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (wanted.has(entry.name)) return full;
+    }
+  }
+  return null;
+}
+
+async function main() {
+  const shots = JSON.parse(fs.readFileSync(path.join(repoDir, 'shots.json'), 'utf8'));
+  fs.mkdirSync(shotsDir, { recursive: true });
+
+  const { chromium } = loadPlaywrightCore();
+  const executablePath = findChromium();
+  const server = await startServer();
+  const problems = [];
+
+  let browser;
+  try {
+    browser = await chromium.launch({
+      executablePath: executablePath ?? undefined,
+      args: ['--no-sandbox', '--disable-gpu'],
+    });
+    // Viewport leaves room for the page padding so the canvas itself is
+    // displayed at exactly 1280x720 CSS pixels.
+    const page = await browser.newPage({ viewport: { width: 1312, height: 900 }, deviceScaleFactor: 1 });
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') problems.push(`console: ${msg.text()}`);
+    });
+    page.on('pageerror', (err) => {
+      problems.push(`pageerror: ${err.message}`);
+    });
+
+    for (const shot of shots) {
+      const url = `http://127.0.0.1:${PORT}/${shot.query}`;
+      await page.goto(url, { waitUntil: 'load', timeout: 15000 });
+      await page.waitForFunction(() => window.__shotReady === true, null, { timeout: 10000 });
+      await page.waitForTimeout(300);
+      const canvas = await page.$('#game');
+      if (!canvas) throw new Error(`canvas #game not found for ${shot.name}`);
+      const outPath = path.join(shotsDir, shot.name);
+      await canvas.screenshot({ path: outPath, type: 'jpeg', quality: 82 });
+      const bytes = fs.statSync(outPath).size;
+      console.log(`${shot.name}: ${bytes} bytes`);
+      if (bytes > MAX_BYTES) problems.push(`${shot.name} is ${bytes} bytes (max ${MAX_BYTES})`);
+    }
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  if (problems.length > 0) {
+    console.error('take-shots FAILED:');
+    for (const problem of problems) console.error(`  ${problem}`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`take-shots OK: ${shots.length} screenshots, no console/page errors.`);
+}
+
+main().catch((err) => {
+  console.error(`take-shots FAILED: ${err instanceof Error ? err.stack : String(err)}`);
+  process.exitCode = 1;
+});

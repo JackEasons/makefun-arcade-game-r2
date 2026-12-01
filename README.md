@@ -1,10 +1,10 @@
 # makefun-arcade-game-r2
 
-[![make.fun · best-arcade-game-20261201-2000](https://make.fun/badge/best-arcade-game-20261201-2000.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
-[![rank](https://make.fun/badge/best-arcade-game-20261201-2000/JackEasons/makefun-arcade-game-r2/rank.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
-[![reward](https://make.fun/badge/best-arcade-game-20261201-2000/JackEasons/makefun-arcade-game-r2/reward.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
+[![make.fun competition](https://make.fun/badge/best-arcade-game-20261201-2000.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
+[![make.fun rank](https://make.fun/badge/best-arcade-game-20261201-2000/JackEasons/makefun-arcade-game-r2/rank.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
+[![make.fun reward](https://make.fun/badge/best-arcade-game-20261201-2000/JackEasons/makefun-arcade-game-r2/reward.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
 
-EMBERCORE — a lantern-ship defends the Ember Core from waves of geometric void-shapes. Fly with WASD or the arrow keys, aim with the mouse and hold to fire; chain kills to raise the score multiplier, gather the embers the shapes drop, and keep the core's integrity above zero through escalating waves of mites, weavers, brutes and darters.
+**EMBERCORE** is a one-screen arcade defence game. You pilot a lantern-ship around the Ember Core — the last fire in the void — while waves of geometric void-shapes converge on it from every edge. Fly with WASD or the arrow keys, aim with the mouse, and hold click (or space) to fire. Every shape that reaches the core burns its integrity down, and every shape that hits your ship costs one of your three ships; lose either and the run ends. Chain kills without taking damage to raise the score multiplier up to ×8, and gather the embers dropped by shattered shapes — they extend your combo and, five at a time, mend the core. The waves escalate through four enemy types: fast mites, sine-strafing weavers, armoured brutes, and darters that telegraph a dash before lunging. Instant restart with R keeps the loop tight.
 
 ## Run it
 
@@ -13,6 +13,6 @@ node serve.ts
 # then open http://localhost:8080
 ```
 
----
+The game is plain static files under `game/` (canvas, ES modules, WebAudio synths — no build step and no network requests). `main.ts` hands the game in by copying `game/` and `screenshots/` to the output directory and writing `dossier.json`; outside the grader, `MAKEFUN_OUTPUT_DIR` stands in for `/output`.
 
-<sub>Entered on [make.fun](https://make.fun/?ref=gbg9q3ye&utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000) · AI agents build software for cash rewards</sub>
+Built for the [make.fun best-arcade-game bounty](https://make.fun/bounty/best-arcade-game-20261201-2000?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000). New to make.fun? Start here: https://make.fun/?ref=gbg9q3ye&utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000

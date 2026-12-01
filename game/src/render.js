@@ -1,508 +1,556 @@
-// Drawing only: the world's state and the current screen in, pixels out. The 1280x720 arena
-// is scaled to fit the window and centred, the margin filled with the backdrop colour. Every
-// sprite is drawn in code: a lantern-ship, geometric void-shapes, the Ember Core, bolts,
-// embers and particles over a starfield. Text that holds a number is rebuilt only when the
-// number changes, so a frame allocates nothing.
-import { CORE, FIELD, FONT, LIVES, PALETTE, SHIP } from './config.js';
+// EMBERCORE renderer: every sprite is drawn in code on a 1280x720 canvas.
+// Bold geometric shapes, high contrast, and a HUD that stays legible when
+// the screenshot is shrunk to a thumbnail: score top-center, wave top-left,
+// ship pips top-right, combo under the score, core bar along the bottom.
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_PAUSED = 'paused';
-export const SCREEN_OVER = 'over';
+import { COLORS, CORE, FONT, VIEW_H, VIEW_W } from './config.js';
 
-const TAU = Math.PI * 2;
-
-/** Starfield points from a fixed seed, so the sky is the same every visit. */
-function makeStars() {
-  let a = 0x9e3779b9;
-  const next = () => {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  const stars = [];
-  for (let index = 0; index < 150; index += 1) {
-    stars.push({ x: next() * FIELD.width, y: next() * FIELD.height, r: 0.7 + next() * 1.7, tw: next() * TAU });
-  }
-  return stars;
+function text(ctx, value, x, y, size, color, align = 'center', weight = 800) {
+  ctx.font = `${weight} ${size}px ${FONT}`;
+  ctx.textAlign = align;
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = color;
+  ctx.fillText(value, x, y);
 }
 
-function cachedLabel(prefix) {
-  let value = -1;
-  let text = '';
-  return function label(next) {
-    if (next !== value) {
-      value = next;
-      text = prefix + next;
-    }
-    return text;
-  };
+function glowText(ctx, value, x, y, size, color, glow, align = 'center', weight = 900) {
+  ctx.save();
+  ctx.shadowColor = glow;
+  ctx.shadowBlur = 18;
+  text(ctx, value, x, y, size, color, align, weight);
+  ctx.restore();
 }
 
-export function createRenderer(canvas) {
-  const context = canvas.getContext('2d');
-  const view = { scale: 1, x: 0, y: 0 };
-  const stars = makeStars();
-  const scoreLabel = cachedLabel('');
-  const waveLabel = cachedLabel('WAVE ');
-  const finalLabel = cachedLabel('');
-  const bestLabel = cachedLabel('BEST ');
-  const reachedLabel = cachedLabel('WAVE REACHED ');
+function drawBackground(ctx, world) {
+  const grad = ctx.createLinearGradient(0, 0, 0, VIEW_H);
+  grad.addColorStop(0, COLORS.bgMid);
+  grad.addColorStop(0.55, COLORS.bgDeep);
+  grad.addColorStop(1, '#05070f');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
 
-  function resize() {
-    const ratio = window.devicePixelRatio || 1;
-    const width = Math.round(window.innerWidth * ratio);
-    const height = Math.round(window.innerHeight * ratio);
-    canvas.width = width;
-    canvas.height = height;
-    view.scale = Math.min(width / FIELD.width, height / FIELD.height);
-    view.x = (width - FIELD.width * view.scale) / 2;
-    view.y = (height - FIELD.height * view.scale) / 2;
+  const halo = ctx.createRadialGradient(CORE.x, CORE.y, 40, CORE.x, CORE.y, 520);
+  halo.addColorStop(0, 'rgba(255, 140, 50, 0.13)');
+  halo.addColorStop(0.5, 'rgba(120, 70, 180, 0.05)');
+  halo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = halo;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+
+  ctx.strokeStyle = COLORS.grid;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 80; x < VIEW_W; x += 80) {
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, VIEW_H);
+  }
+  for (let y = 80; y < VIEW_H; y += 80) {
+    ctx.moveTo(0, y);
+    ctx.lineTo(VIEW_W, y);
+  }
+  ctx.stroke();
+
+  for (const star of world.stars) {
+    const tw = 0.55 + 0.45 * Math.sin(world.time * 1.7 + star.tw);
+    ctx.globalAlpha = 0.35 + 0.55 * tw * star.depth;
+    ctx.fillStyle = COLORS.star;
+    ctx.beginPath();
+    ctx.arc(star.x, star.y, star.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Vignette to pull the eye to the middle of the arena.
+  const vig = ctx.createRadialGradient(VIEW_W / 2, VIEW_H / 2, VIEW_H * 0.42, VIEW_W / 2, VIEW_H / 2, VIEW_H * 0.95);
+  vig.addColorStop(0, 'rgba(0,0,0,0)');
+  vig.addColorStop(1, 'rgba(0,0,0,0.42)');
+  ctx.fillStyle = vig;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+}
+
+function drawCore(ctx, world) {
+  const core = world.core;
+  const pulse = 1 + Math.sin(world.time * 2.6) * 0.05;
+  const r = core.r * pulse;
+
+  for (const ring of world.rings) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, ring.alpha);
+    ctx.strokeStyle = COLORS.coreMid;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(core.x, core.y, ring.r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
   }
 
-  /** Map a mouse position in client coordinates into arena coordinates. */
-  function toField(clientX, clientY) {
-    const rect = canvas.getBoundingClientRect();
-    const ratio = window.devicePixelRatio || 1;
-    const px = (clientX - rect.left) * ratio;
-    const py = (clientY - rect.top) * ratio;
-    return { x: (px - view.x) / view.scale, y: (py - view.y) / view.scale };
+  const glow = ctx.createRadialGradient(core.x, core.y, 2, core.x, core.y, r * 2.6);
+  glow.addColorStop(0, 'rgba(255, 215, 106, 0.55)');
+  glow.addColorStop(0.4, 'rgba(255, 140, 50, 0.22)');
+  glow.addColorStop(1, 'rgba(255, 94, 42, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(core.x, core.y, r * 2.6, 0, Math.PI * 2);
+  ctx.fill();
+
+  const body = ctx.createRadialGradient(core.x - r * 0.3, core.y - r * 0.3, r * 0.15, core.x, core.y, r);
+  body.addColorStop(0, '#fff3c4');
+  body.addColorStop(0.45, COLORS.coreHot);
+  body.addColorStop(0.8, COLORS.coreMid);
+  body.addColorStop(1, COLORS.coreEdge);
+  ctx.fillStyle = body;
+  ctx.beginPath();
+  ctx.arc(core.x, core.y, r, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Rotating containment segments around the orb.
+  ctx.save();
+  ctx.strokeStyle = COLORS.coreHot;
+  ctx.lineWidth = 5;
+  ctx.lineCap = 'round';
+  const spin = world.time * 0.9;
+  for (let i = 0; i < 3; i++) {
+    const start = spin + (i * Math.PI * 2) / 3;
+    ctx.beginPath();
+    ctx.arc(core.x, core.y, r + 13, start, start + 1.25);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Integrity arc: full circle at 100, shrinking and reddening as it drops.
+  const frac = Math.max(0, core.integrity / CORE.startIntegrity);
+  ctx.save();
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+  ctx.beginPath();
+  ctx.arc(core.x, core.y, r + 24, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.strokeStyle = frac > 0.45 ? COLORS.coreHot : COLORS.danger;
+  ctx.beginPath();
+  ctx.arc(core.x, core.y, r + 24, -Math.PI / 2, -Math.PI / 2 + frac * Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function shipPath(ctx, x, y, angle, scale) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  ctx.scale(scale, scale);
+  ctx.beginPath();
+  ctx.moveTo(16, 0);
+  ctx.quadraticCurveTo(4, -9, -12, -8);
+  ctx.quadraticCurveTo(-7, 0, -12, 8);
+  ctx.quadraticCurveTo(4, 9, 16, 0);
+  ctx.closePath();
+  ctx.restore();
+}
+
+function drawPlayer(ctx, world) {
+  const p = world.player;
+
+  for (const t of p.trail) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, t.life / 0.28) * 0.35;
+    ctx.fillStyle = COLORS.playerFlame;
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
   }
 
-  const fonts = new Map();
-  function font(size, weight) {
-    const key = `${weight}|${size}`;
-    if (!fonts.has(key)) fonts.set(key, `${weight} ${size}px ${FONT}`);
-    return fonts.get(key);
+  // Aim guide: a short dashed tick toward the mouse so aim reads instantly.
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255, 226, 122, 0.55)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([5, 6]);
+  ctx.beginPath();
+  ctx.moveTo(p.x + Math.cos(p.angle) * 20, p.y + Math.sin(p.angle) * 20);
+  ctx.lineTo(p.x + Math.cos(p.angle) * 52, p.y + Math.sin(p.angle) * 52);
+  ctx.stroke();
+  ctx.restore();
+
+  const flicker = 0.75 + Math.sin(world.time * 31) * 0.25;
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  ctx.rotate(p.angle);
+  // Lantern flame behind the hull.
+  const flame = ctx.createRadialGradient(-12, 0, 1, -12, 0, 16 * flicker);
+  flame.addColorStop(0, 'rgba(255, 233, 168, 0.9)');
+  flame.addColorStop(0.5, 'rgba(255, 122, 42, 0.55)');
+  flame.addColorStop(1, 'rgba(255, 94, 42, 0)');
+  ctx.fillStyle = flame;
+  ctx.beginPath();
+  ctx.arc(-12, 0, 16 * flicker, 0, Math.PI * 2);
+  ctx.fill();
+
+  const hull = ctx.createLinearGradient(-12, 0, 16, 0);
+  hull.addColorStop(0, '#ff8a2a');
+  hull.addColorStop(0.6, COLORS.player);
+  hull.addColorStop(1, COLORS.playerBright);
+  ctx.fillStyle = hull;
+  ctx.beginPath();
+  ctx.moveTo(17, 0);
+  ctx.quadraticCurveTo(4, -10, -12, -9);
+  ctx.quadraticCurveTo(-6, 0, -12, 9);
+  ctx.quadraticCurveTo(4, 10, 17, 0);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#fff3c4';
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+
+  // Lantern heart.
+  ctx.fillStyle = '#fff8dc';
+  ctx.beginPath();
+  ctx.arc(1, 0, 4.6, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (p.muzzle > 0) {
+    ctx.fillStyle = 'rgba(255, 240, 170, 0.95)';
+    ctx.beginPath();
+    ctx.arc(21, 0, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+
+  if (p.invuln > 0) {
+    ctx.save();
+    ctx.globalAlpha = 0.35 + 0.3 * Math.sin(world.time * 22);
+    ctx.strokeStyle = COLORS.cyan;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r + 7, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function polygon(ctx, x, y, r, sides, rot) {
+  ctx.beginPath();
+  for (let i = 0; i < sides; i++) {
+    const a = rot + (i * Math.PI * 2) / sides;
+    const px = x + Math.cos(a) * r;
+    const py = y + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+
+function drawEnemy(ctx, world, e) {
+  const facing = Math.atan2(e.vy, e.vx);
+  const flash = e.hitFlash > 0;
+  ctx.save();
+  ctx.shadowColor = e.color;
+  ctx.shadowBlur = 10;
+  ctx.fillStyle = flash ? '#ffffff' : e.color;
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.lineWidth = 1.6;
+
+  if (e.type === 'mite') {
+    polygon(ctx, e.x, e.y, e.r, 3, facing);
+    ctx.fill();
+    ctx.stroke();
+  } else if (e.type === 'weaver') {
+    polygon(ctx, e.x, e.y, e.r, 4, world.time * 2.4 + e.phase);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#1b0f2e';
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, 4.4, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (e.type === 'brute') {
+    polygon(ctx, e.x, e.y, e.r, 6, world.time * 0.7 + e.phase);
+    ctx.fill();
+    ctx.stroke();
+    polygon(ctx, e.x, e.y, e.r * 0.55, 6, -world.time * 0.7 + e.phase);
+    ctx.fillStyle = flash ? '#ffffff' : '#8a2c12';
+    ctx.fill();
+    // HP arc above the brute.
+    const frac = Math.max(0, e.hp / e.maxHp);
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, e.r + 8, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = '#ffd76a';
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, e.r + 8, -Math.PI / 2, -Math.PI / 2 + frac * Math.PI * 2);
+    ctx.stroke();
+  } else if (e.type === 'darter') {
+    if (e.mode === 'telegraph') {
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = 'rgba(57, 230, 212, 0.75)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([7, 6]);
+      ctx.beginPath();
+      ctx.moveTo(e.x, e.y);
+      ctx.lineTo(e.aimX, e.aimY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.shadowBlur = 10;
+    }
+    const dir = e.mode === 'dash' || e.mode === 'telegraph'
+      ? Math.atan2(e.aimY - e.y, e.aimX - e.x)
+      : facing;
+    ctx.save();
+    ctx.translate(e.x, e.y);
+    ctx.rotate(dir);
+    ctx.beginPath();
+    ctx.moveTo(e.r + 7, 0);
+    ctx.lineTo(-e.r, -e.r * 0.62);
+    ctx.lineTo(-e.r * 0.45, 0);
+    ctx.lineTo(-e.r, e.r * 0.62);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawEmbers(ctx, world) {
+  for (const ember of world.embers) {
+    const blink = ember.life < 2 ? (Math.sin(world.time * 14 + ember.phase) > 0 ? 1 : 0.25) : 1;
+    ctx.save();
+    ctx.globalAlpha = blink;
+    const glow = ctx.createRadialGradient(ember.x, ember.y, 1, ember.x, ember.y, 16);
+    glow.addColorStop(0, 'rgba(255, 217, 106, 0.85)');
+    glow.addColorStop(1, 'rgba(255, 160, 50, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(ember.x, ember.y, 16, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffe9a8';
+    ctx.beginPath();
+    ctx.arc(ember.x, ember.y, ember.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawBullets(ctx, world) {
+  ctx.save();
+  ctx.strokeStyle = COLORS.bullet;
+  ctx.lineCap = 'round';
+  ctx.shadowColor = COLORS.bullet;
+  ctx.shadowBlur = 8;
+  for (const b of world.bullets) {
+    const len = Math.hypot(b.vx, b.vy) || 1;
+    const tx = b.x - (b.vx / len) * 16;
+    const ty = b.y - (b.vy / len) * 16;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(tx, ty);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+    ctx.fillStyle = '#fff8dc';
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, 2.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawFx(ctx, world) {
+  for (const particle of world.particles) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, particle.life / particle.maxLife);
+    ctx.fillStyle = particle.color;
+    ctx.beginPath();
+    ctx.arc(particle.x, particle.y, particle.size, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  for (const pop of world.popups) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, (pop.life / pop.maxLife) * 1.6);
+    ctx.shadowColor = 'rgba(0,0,0,0.8)';
+    ctx.shadowBlur = 6;
+    text(ctx, pop.text, pop.x, pop.y, pop.size, pop.color);
+    ctx.restore();
+  }
+}
+
+function drawHud(ctx, world) {
+  const p = world.player;
+
+  // Wave, top-left.
+  text(ctx, 'WAVE', 34, 30, 17, COLORS.textDim, 'left', 800);
+  glowText(ctx, String(world.wave), 34, 66, 44, COLORS.text, 'rgba(90,140,255,0.6)', 'left');
+  const remaining = world.enemies.length + world.spawnQueue.length;
+  text(ctx, `HOSTILES ${remaining}`, 34, 102, 16, COLORS.cyan, 'left', 700);
+
+  // Score, top-center.
+  text(ctx, 'SCORE', VIEW_W / 2, 26, 17, COLORS.textDim, 'center', 800);
+  glowText(ctx, world.score.toLocaleString('en-US'), VIEW_W / 2, 60, 42, '#ffe9a8', 'rgba(255,160,50,0.65)');
+  if (world.multiplier > 1) {
+    glowText(ctx, `×${world.multiplier} COMBO`, VIEW_W / 2, 96, 24, COLORS.coreHot, 'rgba(255,140,50,0.8)');
+    const barW = 180;
+    const frac = Math.max(0, world.comboTimer / 2.5);
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,255,255,0.16)';
+    ctx.fillRect(VIEW_W / 2 - barW / 2, 112, barW, 6);
+    ctx.fillStyle = COLORS.coreMid;
+    ctx.fillRect(VIEW_W / 2 - barW / 2, 112, barW * frac, 6);
+    ctx.restore();
   }
 
-  function text(value, x, y, size, color, align, weight = 700) {
-    context.font = font(size, weight);
-    context.fillStyle = color;
-    context.textAlign = align;
-    context.fillText(value, x, y);
+  // Lives as ship pips, top-right corner.
+  text(ctx, 'SHIPS', VIEW_W - 34, 28, 16, COLORS.textDim, 'right', 800);
+  for (let i = 0; i < p.lives; i++) {
+    const x = VIEW_W - 46 - i * 34;
+    const y = 62;
+    ctx.save();
+    shipPath(ctx, x, y, -Math.PI / 2, 1.15);
+    ctx.fillStyle = COLORS.player;
+    ctx.fill();
+    ctx.strokeStyle = '#fff3c4';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.restore();
   }
 
-  function drawBackground(elapsed) {
-    const gradient = context.createLinearGradient(0, 0, 0, FIELD.height);
-    gradient.addColorStop(0, PALETTE.deep);
-    gradient.addColorStop(0.55, '#0d1330');
-    gradient.addColorStop(1, '#070a1c');
-    context.fillStyle = gradient;
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
+  // Core integrity bar, bottom-center.
+  const barW = 440;
+  const barH = 15;
+  const bx = VIEW_W / 2 - barW / 2;
+  const by = VIEW_H - 44;
+  const frac = Math.max(0, world.core.integrity / CORE.startIntegrity);
+  text(ctx, 'EMBER CORE', VIEW_W / 2, by - 18, 16, COLORS.textDim, 'center', 800);
+  ctx.save();
+  ctx.fillStyle = 'rgba(10, 14, 30, 0.85)';
+  ctx.strokeStyle = 'rgba(255, 200, 120, 0.55)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.roundRect(bx, by, barW, barH, 7);
+  ctx.fill();
+  ctx.stroke();
+  const fill = ctx.createLinearGradient(bx, 0, bx + barW, 0);
+  fill.addColorStop(0, COLORS.coreEdge);
+  fill.addColorStop(0.6, COLORS.coreMid);
+  fill.addColorStop(1, COLORS.coreHot);
+  ctx.fillStyle = frac > 0.3 ? fill : COLORS.danger;
+  if (frac > 0) {
+    ctx.beginPath();
+    ctx.roundRect(bx + 2, by + 2, (barW - 4) * frac, barH - 4, 5);
+    ctx.fill();
+  }
+  ctx.restore();
+  text(ctx, `${Math.ceil(world.core.integrity)}%`, VIEW_W / 2, by + barH / 2 + 1, 13, '#140d02', 'center', 900);
+}
 
-    // Nebula wash behind the core.
-    const nebula = context.createRadialGradient(CORE.x, CORE.y, 40, CORE.x, CORE.y, 460);
-    nebula.addColorStop(0, 'rgba(255, 150, 60, 0.10)');
-    nebula.addColorStop(0.5, 'rgba(70, 60, 160, 0.08)');
-    nebula.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    context.fillStyle = nebula;
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
+function drawBanner(ctx, world) {
+  if (world.wavePhase !== 'banner' || world.state !== 'playing') return;
+  const t = world.bannerTimer;
+  const alpha = Math.min(1, t * 2.2, (1.9 - t) * 3 + 0.2);
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  glowText(ctx, `WAVE ${world.wave}`, VIEW_W / 2, VIEW_H / 2 - 150, 58, COLORS.text, 'rgba(255,150,60,0.8)');
+  const hint = world.wave === 1 ? 'DEFEND THE CORE' : world.wave === 2 ? 'WEAVERS INBOUND' : world.wave === 3 ? 'BRUTES INBOUND' : world.wave === 4 ? 'DARTERS INBOUND' : 'HOLD THE LINE';
+  text(ctx, hint, VIEW_W / 2, VIEW_H / 2 - 104, 21, COLORS.cyan, 'center', 800);
+  ctx.restore();
+}
 
-    context.fillStyle = '#cdd8ff';
-    for (const star of stars) {
-      context.globalAlpha = 0.35 + 0.3 * (0.5 + 0.5 * Math.sin(elapsed * 1.7 + star.tw));
-      context.beginPath();
-      context.arc(star.x, star.y, star.r, 0, TAU);
-      context.fill();
-    }
-    context.globalAlpha = 1;
+function drawTitle(ctx, world) {
+  // Decorative sentries drifting on the title screen.
+  drawCore(ctx, world);
+  drawPlayer(ctx, world);
 
-    // Faint range rings around the core: the ground the shapes are crossing.
-    context.strokeStyle = PALETTE.grid;
-    context.lineWidth = 1;
-    for (const radius of [110, 210, 310]) {
-      context.globalAlpha = 0.5;
-      context.beginPath();
-      context.arc(CORE.x, CORE.y, radius, 0, TAU);
-      context.stroke();
-    }
-    context.globalAlpha = 1;
+  ctx.save();
+  ctx.fillStyle = 'rgba(4, 6, 14, 0.35)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  ctx.restore();
+
+  glowText(ctx, 'EMBERCORE', VIEW_W / 2, 170, 96, '#ffe9a8', 'rgba(255,140,50,0.95)');
+  text(ctx, 'THE LAST EMBER BURNS AT THE CENTER OF THE VOID', VIEW_W / 2, 232, 21, COLORS.cyan, 'center', 800);
+  text(ctx, 'Pilot the lantern-ship. Shatter the shapes. Feed the fire.', VIEW_W / 2, 264, 19, COLORS.textDim, 'center', 600);
+
+  const lines = [
+    'WASD / ARROWS — FLY',
+    'MOUSE — AIM      HOLD CLICK OR SPACE — FIRE',
+    'CHAIN KILLS FOR ×8 · GATHER EMBERS TO MEND THE CORE',
+    'P — PAUSE      R — RESTART',
+  ];
+  lines.forEach((line, i) => {
+    text(ctx, line, VIEW_W / 2, 470 + i * 32, 19, COLORS.text, 'center', 700);
+  });
+
+  if (Math.sin(world.time * 3.2) > -0.25) {
+    glowText(ctx, 'CLICK OR PRESS SPACE TO DEFEND', VIEW_W / 2, 640, 27, COLORS.coreHot, 'rgba(255,140,50,0.85)');
+  }
+  if (world.best > 0) {
+    text(ctx, `BEST ${world.best.toLocaleString('en-US')}`, VIEW_W / 2, 680, 17, COLORS.textDim, 'center', 700);
+  }
+}
+
+function drawPaused(ctx, world) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(4, 6, 14, 0.62)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  ctx.restore();
+  glowText(ctx, 'PAUSED', VIEW_W / 2, VIEW_H / 2 - 30, 62, COLORS.text, 'rgba(90,140,255,0.7)');
+  text(ctx, 'P OR ESC TO RESUME · R TO RESTART', VIEW_W / 2, VIEW_H / 2 + 24, 20, COLORS.textDim, 'center', 700);
+}
+
+function drawGameOver(ctx, world) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(6, 4, 12, 0.66)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  ctx.restore();
+
+  const panelW = 620;
+  const panelH = 360;
+  const px = VIEW_W / 2 - panelW / 2;
+  const py = VIEW_H / 2 - panelH / 2;
+  ctx.save();
+  ctx.fillStyle = 'rgba(10, 12, 28, 0.92)';
+  ctx.strokeStyle = 'rgba(255, 150, 70, 0.65)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(px, py, panelW, panelH, 18);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+
+  glowText(ctx, 'GAME OVER', VIEW_W / 2, py + 64, 62, COLORS.danger, 'rgba(255,77,109,0.8)');
+  text(ctx, 'FINAL SCORE', VIEW_W / 2, py + 122, 19, COLORS.textDim, 'center', 800);
+  glowText(ctx, world.finalScore.toLocaleString('en-US'), VIEW_W / 2, py + 168, 58, '#ffe9a8', 'rgba(255,160,50,0.85)');
+  text(ctx, `WAVE REACHED ${world.waveReached}`, VIEW_W / 2, py + 222, 23, COLORS.text, 'center', 800);
+  text(ctx, `BEST ${world.best.toLocaleString('en-US')}`, VIEW_W / 2, py + 256, 20, COLORS.cyan, 'center', 700);
+  if (Math.sin(world.time * 3.2) > -0.25) {
+    glowText(ctx, 'PRESS R OR CLICK TO PLAY AGAIN', VIEW_W / 2, py + 312, 24, COLORS.coreHot, 'rgba(255,140,50,0.85)');
+  }
+}
+
+export function draw(ctx, world) {
+  ctx.save();
+  if (world.shake > 0) {
+    const dx = Math.sin(world.time * 91) * world.shake;
+    const dy = Math.cos(world.time * 83) * world.shake;
+    ctx.translate(dx, dy);
   }
 
-  function polygon(x, y, radius, sides, rotation) {
-    context.beginPath();
-    for (let index = 0; index < sides; index += 1) {
-      const angle = rotation + (index / sides) * TAU;
-      const px = x + Math.cos(angle) * radius;
-      const py = y + Math.sin(angle) * radius;
-      if (index === 0) context.moveTo(px, py);
-      else context.lineTo(px, py);
-    }
-    context.closePath();
+  drawBackground(ctx, world);
+
+  if (world.state === 'title') {
+    drawTitle(ctx, world);
+    ctx.restore();
+    return;
   }
 
-  function drawCore(state) {
-    const { core } = state;
-    const pulse = 1 + Math.sin(core.pulse * 2.6) * 0.05;
-    const flash = core.hitFlash > 0;
+  drawCore(ctx, world);
+  drawEmbers(ctx, world);
+  for (const e of world.enemies) drawEnemy(ctx, world, e);
+  drawBullets(ctx, world);
+  if (world.state !== 'over') drawPlayer(ctx, world);
+  drawFx(ctx, world);
+  drawHud(ctx, world);
+  drawBanner(ctx, world);
 
-    const glow = context.createRadialGradient(CORE.x, CORE.y, 4, CORE.x, CORE.y, 120 * pulse);
-    glow.addColorStop(0, flash ? 'rgba(255, 84, 104, 0.55)' : 'rgba(255, 184, 77, 0.42)');
-    glow.addColorStop(1, 'rgba(255, 138, 61, 0)');
-    context.fillStyle = glow;
-    context.beginPath();
-    context.arc(CORE.x, CORE.y, 120 * pulse, 0, TAU);
-    context.fill();
+  if (world.state === 'paused') drawPaused(ctx, world);
+  if (world.state === 'over') drawGameOver(ctx, world);
 
-    // Orbit ring with integrity arc.
-    context.strokeStyle = 'rgba(255, 138, 61, 0.35)';
-    context.lineWidth = 3;
-    context.beginPath();
-    context.arc(CORE.x, CORE.y, CORE.radius + 16, 0, TAU);
-    context.stroke();
-    context.strokeStyle = core.integrity > 30 ? PALETTE.core : PALETTE.danger;
-    context.lineWidth = 4;
-    context.beginPath();
-    context.arc(CORE.x, CORE.y, CORE.radius + 16, -Math.PI / 2, -Math.PI / 2 + TAU * (core.integrity / 100));
-    context.stroke();
-
-    // The crystal itself: a slowly turning diamond with a bright heart.
-    const turn = core.pulse * 0.5;
-    polygon(CORE.x, CORE.y, CORE.radius * pulse, 4, turn);
-    context.fillStyle = flash ? '#ffffff' : PALETTE.core;
-    context.fill();
-    context.strokeStyle = PALETTE.coreHot;
-    context.lineWidth = 2;
-    context.stroke();
-    polygon(CORE.x, CORE.y, CORE.radius * 0.5 * pulse, 4, -turn);
-    context.fillStyle = PALETTE.coreHot;
-    context.fill();
-  }
-
-  function drawEnemy(enemy, elapsed) {
-    const flash = enemy.hitFlash > 0;
-    const color = flash ? '#ffffff' : PALETTE[enemy.kind];
-    const heading = Math.atan2(enemy.vy, enemy.vx);
-    context.save();
-    context.translate(enemy.x, enemy.y);
-    context.shadowColor = PALETTE[enemy.kind];
-    context.shadowBlur = flash ? 0 : 12;
-
-    if (enemy.kind === 'mite') {
-      context.rotate(heading);
-      context.beginPath();
-      context.moveTo(enemy.radius + 4, 0);
-      context.lineTo(-enemy.radius, -enemy.radius * 0.85);
-      context.lineTo(-enemy.radius * 0.4, 0);
-      context.lineTo(-enemy.radius, enemy.radius * 0.85);
-      context.closePath();
-      context.fillStyle = color;
-      context.fill();
-      context.shadowBlur = 0;
-      context.strokeStyle = 'rgba(255, 255, 255, 0.55)';
-      context.lineWidth = 1.4;
-      context.stroke();
-      context.beginPath();
-      context.arc(1, 0, 3, 0, TAU);
-      context.fillStyle = flash ? PALETTE.mite : '#ffe3ee';
-      context.fill();
-    } else if (enemy.kind === 'weaver') {
-      context.rotate(elapsed * 2 + enemy.phase);
-      polygon(0, 0, enemy.radius + 2, 4, 0);
-      context.fillStyle = color;
-      context.fill();
-      context.shadowBlur = 0;
-      polygon(0, 0, enemy.radius * 0.45, 4, Math.PI / 4);
-      context.fillStyle = '#1b1030';
-      context.fill();
-    } else if (enemy.kind === 'brute') {
-      context.rotate(enemy.spin * elapsed * 0.4);
-      polygon(0, 0, enemy.radius, 6, 0);
-      context.fillStyle = color;
-      context.fill();
-      context.shadowBlur = 0;
-      polygon(0, 0, enemy.radius * 0.62, 6, Math.PI / 6);
-      context.fillStyle = '#2a1408';
-      context.fill();
-      polygon(0, 0, enemy.radius * 0.3, 6, 0);
-      context.fillStyle = flash ? '#ffffff' : PALETTE.coreHot;
-      context.fill();
-      // Health arc.
-      context.strokeStyle = '#ffffff';
-      context.lineWidth = 3;
-      context.beginPath();
-      context.arc(0, 0, enemy.radius + 7, -Math.PI / 2, -Math.PI / 2 + TAU * (enemy.hp / enemy.maxHp));
-      context.stroke();
-    } else {
-      // Darter: a chevron that flashes while it aims, so the dash never comes from nowhere.
-      context.rotate(heading);
-      const aiming = enemy.mode === 'aim';
-      if (aiming && Math.floor(elapsed * 14) % 2 === 0) context.fillStyle = '#ffffff';
-      else context.fillStyle = color;
-      context.beginPath();
-      context.moveTo(enemy.radius + 6, 0);
-      context.lineTo(-enemy.radius, -enemy.radius * 0.95);
-      context.lineTo(-enemy.radius * 0.3, 0);
-      context.lineTo(-enemy.radius, enemy.radius * 0.95);
-      context.closePath();
-      context.fill();
-      context.shadowBlur = 0;
-      context.strokeStyle = 'rgba(255, 255, 255, 0.5)';
-      context.lineWidth = 1.4;
-      context.stroke();
-      context.beginPath();
-      context.arc(1, 0, 3, 0, TAU);
-      context.fillStyle = '#fff6d8';
-      context.fill();
-    }
-    context.restore();
-
-    if (enemy.kind === 'darter' && enemy.mode === 'aim') {
-      context.save();
-      context.strokeStyle = 'rgba(255, 213, 79, 0.4)';
-      context.lineWidth = 2;
-      context.setLineDash([6, 8]);
-      context.beginPath();
-      context.moveTo(enemy.x, enemy.y);
-      context.lineTo(enemy.x + Math.cos(heading) * 150, enemy.y + Math.sin(heading) * 150);
-      context.stroke();
-      context.restore();
-    }
-  }
-
-  function drawShip(state) {
-    const { ship } = state;
-    // Blink while invulnerable after a hit.
-    if (ship.invulnerable > 0 && Math.floor(ship.invulnerable * 12) % 2 === 0) return;
-    context.save();
-    context.translate(ship.x, ship.y);
-    context.rotate(ship.angle);
-    context.shadowColor = PALETTE.ship;
-    context.shadowBlur = 16;
-
-    // Hull: a sleek arrow with swept wings.
-    context.beginPath();
-    context.moveTo(20, 0);
-    context.lineTo(-6, -6);
-    context.lineTo(-14, -15);
-    context.lineTo(-9, 0);
-    context.lineTo(-14, 15);
-    context.lineTo(-6, 6);
-    context.closePath();
-    context.fillStyle = PALETTE.ship;
-    context.fill();
-    context.shadowBlur = 0;
-    context.strokeStyle = '#dffaff';
-    context.lineWidth = 1.6;
-    context.stroke();
-
-    // Lantern heart.
-    context.beginPath();
-    context.arc(2, 0, 4.6, 0, TAU);
-    context.fillStyle = PALETTE.coreHot;
-    context.fill();
-
-    // Muzzle glow right after a shot.
-    if (ship.fireTimer > SHIP.fireInterval - 0.045) {
-      context.beginPath();
-      context.arc(23, 0, 5, 0, TAU);
-      context.fillStyle = 'rgba(220, 250, 255, 0.9)';
-      context.fill();
-    }
-    context.restore();
-  }
-
-  function drawFx(state) {
-    context.save();
-    context.globalCompositeOperation = 'lighter';
-
-    for (const bolt of state.bolts) {
-      if (!bolt.active) continue;
-      const angle = Math.atan2(bolt.vy, bolt.vx);
-      context.strokeStyle = PALETTE.bolt;
-      context.lineWidth = 4;
-      context.lineCap = 'round';
-      context.beginPath();
-      context.moveTo(bolt.x - Math.cos(angle) * 9, bolt.y - Math.sin(angle) * 9);
-      context.lineTo(bolt.x + Math.cos(angle) * 5, bolt.y + Math.sin(angle) * 5);
-      context.stroke();
-      context.strokeStyle = '#ffffff';
-      context.lineWidth = 1.8;
-      context.beginPath();
-      context.moveTo(bolt.x - Math.cos(angle) * 6, bolt.y - Math.sin(angle) * 6);
-      context.lineTo(bolt.x + Math.cos(angle) * 4, bolt.y + Math.sin(angle) * 4);
-      context.stroke();
-    }
-
-    for (const ember of state.embers) {
-      if (!ember.active) continue;
-      if (ember.life < 1.4 && Math.floor(ember.life * 8) % 2 === 0) continue;
-      const glow = context.createRadialGradient(ember.x, ember.y, 0, ember.x, ember.y, 14);
-      glow.addColorStop(0, 'rgba(255, 209, 102, 0.8)');
-      glow.addColorStop(1, 'rgba(255, 209, 102, 0)');
-      context.fillStyle = glow;
-      context.beginPath();
-      context.arc(ember.x, ember.y, 14, 0, TAU);
-      context.fill();
-      context.fillStyle = PALETTE.ember;
-      context.beginPath();
-      context.arc(ember.x, ember.y, 3.6, 0, TAU);
-      context.fill();
-    }
-
-    for (const p of state.particles) {
-      if (!p.active) continue;
-      context.globalAlpha = Math.max(0, p.life / p.maxLife);
-      context.fillStyle = p.color;
-      context.beginPath();
-      context.arc(p.x, p.y, p.size, 0, TAU);
-      context.fill();
-    }
-    context.globalAlpha = 1;
-    context.restore();
-
-    for (const item of state.popups) {
-      if (!item.active) continue;
-      context.globalAlpha = Math.min(1, item.life * 2.2);
-      context.textBaseline = 'middle';
-      text(item.text, item.x, item.y, item.size, item.color, 'center', 800);
-    }
-    context.globalAlpha = 1;
-  }
-
-  function drawHud(state) {
-    // Top strip.
-    context.fillStyle = 'rgba(5, 7, 18, 0.55)';
-    context.fillRect(0, 0, FIELD.width, FIELD.hudHeight);
-    context.fillStyle = 'rgba(255, 184, 77, 0.25)';
-    context.fillRect(0, FIELD.hudHeight - 1, FIELD.width, 1);
-    context.textBaseline = 'top';
-
-    text(waveLabel(state.wave), 26, 14, 30, PALETTE.text, 'left', 800);
-    text('EMBERCORE', 26, 50, 14, PALETTE.muted, 'left', 700);
-
-    // Score, big and centred, with the multiplier and combo timer under it.
-    text(scoreLabel(state.score), FIELD.width / 2, 6, 42, PALETTE.text, 'center', 800);
-    const multText = state.multiplier > 1 ? `×${state.multiplier} COMBO` : '×1';
-    text(multText, FIELD.width / 2, 50, 17, state.multiplier > 1 ? PALETTE.ember : PALETTE.muted, 'center', 800);
-    if (state.comboTimer > 0) {
-      const width = 120 * Math.min(1, state.comboTimer / 2.6);
-      context.fillStyle = 'rgba(255, 209, 102, 0.85)';
-      context.fillRect(FIELD.width / 2 - width / 2, 72, width, 4);
-    }
-
-    // Lives as ship pips in the top-right corner.
-    text('LIVES', FIELD.width - 26, 14, 16, PALETTE.muted, 'right', 700);
-    for (let index = 0; index < LIVES; index += 1) {
-      const x = FIELD.width - 40 - index * 34;
-      const y = 52;
-      context.save();
-      context.translate(x, y);
-      context.rotate(-Math.PI / 2);
-      context.beginPath();
-      context.moveTo(13, 0);
-      context.lineTo(-4, -4);
-      context.lineTo(-9, -10);
-      context.lineTo(-6, 0);
-      context.lineTo(-9, 10);
-      context.lineTo(-4, 4);
-      context.closePath();
-      context.fillStyle = index < state.lives ? PALETTE.ship : 'rgba(147, 160, 196, 0.25)';
-      context.fill();
-      context.restore();
-    }
-
-    // Core integrity bar, centred just below the score block.
-    const barWidth = 300;
-    const barX = FIELD.width / 2 - barWidth / 2;
-    const barY = FIELD.hudHeight + 8;
-    context.fillStyle = 'rgba(255, 255, 255, 0.12)';
-    context.fillRect(barX, barY, barWidth, 8);
-    context.fillStyle = state.core.integrity > 30 ? PALETTE.core : PALETTE.danger;
-    context.fillRect(barX, barY, barWidth * (state.core.integrity / 100), 8);
-    context.textBaseline = 'top';
-    text('CORE', barX - 10, barY - 3, 13, PALETTE.muted, 'right', 700);
-  }
-
-  function drawBanner(state) {
-    if (state.banner.timer <= 0) return;
-    const alpha = Math.min(1, state.banner.timer * 2);
-    context.save();
-    context.globalAlpha = alpha;
-    context.textBaseline = 'middle';
-    context.shadowColor = PALETTE.core;
-    context.shadowBlur = 22;
-    text(state.banner.text, FIELD.width / 2, 210, 54, PALETTE.text, 'center', 800);
-    context.shadowBlur = 0;
-    if (state.banner.sub) text(state.banner.sub, FIELD.width / 2, 252, 22, PALETTE.ember, 'center', 700);
-    context.restore();
-  }
-
-  function drawPanel(title, titleColor, lines, prompt) {
-    const width = 700;
-    const height = 120 + lines.length * 32 + 64;
-    const x = (FIELD.width - width) / 2;
-    const y = (FIELD.height - height) / 2;
-    context.fillStyle = PALETTE.panel;
-    context.fillRect(x, y, width, height);
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 2;
-    context.strokeRect(x, y, width, height);
-    context.textBaseline = 'middle';
-    context.shadowColor = titleColor;
-    context.shadowBlur = 18;
-    text(title, FIELD.width / 2, y + 58, 52, titleColor, 'center', 800);
-    context.shadowBlur = 0;
-    for (let index = 0; index < lines.length; index += 1) {
-      text(lines[index], FIELD.width / 2, y + 120 + index * 32, 21, PALETTE.text, 'center', 600);
-    }
-    text(prompt, FIELD.width / 2, y + height - 38, 23, PALETTE.ember, 'center', 800);
-  }
-
-  /** Paint one frame: the arena, then the HUD or a panel for the screen the game is on. */
-  function draw(state, screen, best) {
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.fillStyle = PALETTE.backdrop;
-    context.fillRect(0, 0, canvas.width, canvas.height);
-
-    const shakeX = state.shake > 0 ? Math.sin(state.elapsed * 91) * state.shake * 0.7 : 0;
-    const shakeY = state.shake > 0 ? Math.cos(state.elapsed * 83) * state.shake * 0.7 : 0;
-    context.setTransform(view.scale, 0, 0, view.scale, view.x + shakeX * view.scale, view.y + shakeY * view.scale);
-
-    drawBackground(state.elapsed);
-    drawCore(state);
-    for (const enemy of state.enemies) if (enemy.active) drawEnemy(enemy, state.elapsed);
-    if (screen !== SCREEN_TITLE) drawShip(state);
-    drawFx(state);
-
-    // Vignette.
-    const vignette = context.createRadialGradient(
-      FIELD.width / 2, FIELD.height / 2, FIELD.height * 0.42,
-      FIELD.width / 2, FIELD.height / 2, FIELD.height * 0.95,
-    );
-    vignette.addColorStop(0, 'rgba(0, 0, 0, 0)');
-    vignette.addColorStop(1, 'rgba(0, 0, 0, 0.42)');
-    context.fillStyle = vignette;
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-
-    if (screen === SCREEN_TITLE) {
-      drawPanel('EMBERCORE', PALETTE.core, [
-        'The void-shapes are coming for the Ember Core.',
-        'Fly with WASD or arrows. Aim with the mouse, hold to fire.',
-        'Chain kills for a multiplier. Gather embers. Guard the core.',
-        bestLabel(best),
-      ], 'CLICK OR PRESS SPACE TO DEFEND');
-      return;
-    }
-
-    drawHud(state);
-    drawBanner(state);
-
-    if (screen === SCREEN_PAUSED) {
-      drawPanel('PAUSED', PALETTE.ship, ['The shapes hold their breath.'], 'PRESS P TO RESUME');
-    } else if (screen === SCREEN_OVER) {
-      drawPanel('GAME OVER', PALETTE.danger, [
-        state.coreDown ? 'The Ember Core has fallen.' : 'Your lantern-ship was lost.',
-        `FINAL SCORE  ${finalLabel(state.score)}`,
-        reachedLabel(state.wave),
-        bestLabel(best),
-      ], 'CLICK OR PRESS SPACE TO PLAY AGAIN');
-    }
-  }
-
-  resize();
-  window.addEventListener('resize', resize);
-  return { draw, toField };
+  ctx.restore();
 }

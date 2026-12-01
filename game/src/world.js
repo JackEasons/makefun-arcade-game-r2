@@ -1,579 +1,587 @@
-// The game's rules and state, with no drawing and no browser in it: the lantern-ship, the
-// Ember Core it defends, waves of void-shapes, bolts, embers, particles and the combo
-// multiplier. step() advances one fixed step and returns what happened as bit flags, so the
-// caller can react (sound, announcements) without the world knowing about screens. All
-// randomness comes from the seeded generator handed in, so a seed always plays the same game.
-import { COMBO, CORE, EMBER, ENEMIES, FIELD, LIVES, PALETTE, POOLS, SHIP, WAVE } from './config.js';
-import { range } from './random.js';
+// EMBERCORE simulation: player lantern-ship, the Ember Core, four enemy
+// types, bullets, embers, combo scoring, waves and particles. Rendering
+// lives in render.js; this file only advances state. update() is called
+// with a fixed dt (1/60) from main.js so play and staged shots agree.
 
-export const EVENT_SHOOT = 1;
-export const EVENT_KILL = 2;
-export const EVENT_EMBER = 4;
-export const EVENT_CORE_HIT = 8;
-export const EVENT_SHIP_HIT = 16;
-export const EVENT_WAVE = 32;
-export const EVENT_WAVE_CLEAR = 64;
-export const EVENT_OVER = 128;
+import { BULLET, COLORS, COMBO, CORE, DARTER, EMBER, ENEMIES, PLAYER, VIEW_H, VIEW_W, WAVE, WAVE_MIX } from './config.js';
+import { makeRng } from './random.js';
 
-const KIND_NAMES = Object.keys(ENEMIES);
-const TAU = Math.PI * 2;
+const BEST_KEY = 'embercore-best-score';
 
-function pool(count, make) {
-  const items = [];
-  for (let index = 0; index < count; index += 1) items.push(make());
-  return items;
+function loadBest() {
+  try {
+    const raw = window.localStorage.getItem(BEST_KEY);
+    const value = raw === null ? 0 : Number.parseInt(raw, 10);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
 }
 
-function free(items) {
-  for (let index = 0; index < items.length; index += 1) if (!items[index].active) return items[index];
-  return null;
+function saveBest(value) {
+  try {
+    window.localStorage.setItem(BEST_KEY, String(value));
+  } catch {
+    // Private mode or storage disabled: the best score just stays in memory.
+  }
 }
 
-export function createWorld(random) {
-  const ship = { x: CORE.x, y: CORE.y + 150, vx: 0, vy: 0, angle: -Math.PI / 2, invulnerable: 0, fireTimer: 0, thrusting: false };
-  const core = { integrity: CORE.integrity, hitFlash: 0, pulse: 0 };
-  const enemies = pool(POOLS.enemies, () => ({
-    active: false, kind: 'mite', x: 0, y: 0, vx: 0, vy: 0, hp: 1, maxHp: 1, radius: 10,
-    phase: 0, hitFlash: 0, mode: 'seek', modeTimer: 0, dashX: 0, dashY: 0, spin: 0,
-  }));
-  const bolts = pool(POOLS.bolts, () => ({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0 }));
-  const embers = pool(POOLS.embers, () => ({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0 }));
-  const particles = pool(POOLS.particles, () => ({
-    active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, maxLife: 1, size: 2, color: '#fff', drag: 0,
-  }));
-  const popups = pool(POOLS.popups, () => ({ active: false, x: 0, y: 0, life: 0, text: '', color: '#fff', size: 20 }));
+function makeStars(rng) {
+  const stars = [];
+  for (let i = 0; i < 150; i++) {
+    stars.push({
+      x: rng.range(0, VIEW_W),
+      y: rng.range(0, VIEW_H),
+      size: rng.range(0.6, 2.2),
+      depth: rng.range(0.25, 1),
+      tw: rng.range(0, Math.PI * 2),
+    });
+  }
+  return stars;
+}
 
-  const state = {
-    ship, core, enemies, bolts, embers, particles, popups,
-    score: 0, lives: LIVES, wave: 0, kills: 0, elapsed: 0,
-    combo: 0, comboTimer: 0, multiplier: 1,
-    phase: 'banner', phaseTimer: 0, budget: 0, spawnTimer: 0,
-    shake: 0, banner: { text: '', sub: '', timer: 0 }, over: false, coreDown: false,
+export function createWorld(seed) {
+  const rng = makeRng(seed);
+  const world = {
+    state: 'title', // title | playing | paused | over
+    seed,
+    rng,
+    time: 0,
+    player: freshPlayer(),
+    core: { x: CORE.x, y: CORE.y, r: CORE.radius, integrity: CORE.startIntegrity, pulseTimer: 0 },
+    enemies: [],
+    bullets: [],
+    embers: [],
+    particles: [],
+    popups: [],
+    rings: [],
+    stars: makeStars(rng),
+    score: 0,
+    best: loadBest(),
+    finalScore: 0,
+    waveReached: 0,
+    multiplier: 1,
+    comboCount: 0,
+    comboTimer: 0,
+    emberBank: 0,
+    kills: 0,
+    wave: 1,
+    wavePhase: 'banner', // banner | fighting
+    bannerTimer: 0,
+    spawnQueue: [],
+    spawnTimer: 0,
+    shake: 0,
+    events: [], // sound cues drained by main.js each frame
   };
+  return world;
+}
 
-  function burst(x, y, color, count, speed, size, life) {
-    for (let index = 0; index < count; index += 1) {
-      const p = free(particles);
-      if (p === null) return;
-      const angle = random() * TAU;
-      const velocity = speed * (0.25 + random() * 0.75);
-      p.active = true;
-      p.x = x; p.y = y;
-      p.vx = Math.cos(angle) * velocity;
-      p.vy = Math.sin(angle) * velocity;
-      p.maxLife = life * (0.5 + random() * 0.8);
-      p.life = p.maxLife;
-      p.size = size * (0.6 + random() * 0.9);
-      p.color = color;
-      p.drag = 2.2;
-    }
+function freshPlayer() {
+  return {
+    x: CORE.x - 170,
+    y: CORE.y + 120,
+    vx: 0,
+    vy: 0,
+    r: PLAYER.radius,
+    angle: -Math.PI / 3,
+    lives: PLAYER.startLives,
+    fireCd: 0,
+    invuln: 0,
+    muzzle: 0,
+    trail: [],
+  };
+}
+
+export function startGame(world) {
+  world.player = freshPlayer();
+  world.core.integrity = CORE.startIntegrity;
+  world.core.pulseTimer = 0;
+  world.enemies = [];
+  world.bullets = [];
+  world.embers = [];
+  world.particles = [];
+  world.popups = [];
+  world.rings = [];
+  world.score = 0;
+  world.finalScore = 0;
+  world.multiplier = 1;
+  world.comboCount = 0;
+  world.comboTimer = 0;
+  world.emberBank = 0;
+  world.kills = 0;
+  world.wave = 1;
+  world.waveReached = 1;
+  world.shake = 0;
+  world.state = 'playing';
+  beginWave(world, 1);
+  world.events.push('uiStart');
+}
+
+function mixForWave(wave) {
+  let weights = WAVE_MIX[0].weights;
+  for (const row of WAVE_MIX) {
+    if (wave >= row.fromWave) weights = row.weights;
   }
+  return weights;
+}
 
-  function popup(x, y, text, color, size) {
-    const item = free(popups);
-    if (item === null) return;
-    item.active = true;
-    item.x = x; item.y = y;
-    item.life = 0.95;
-    item.text = text;
-    item.color = color;
-    item.size = size;
+export function beginWave(world, wave) {
+  world.wave = wave;
+  world.waveReached = Math.max(world.waveReached, wave);
+  const count = WAVE.baseCount + WAVE.perWave * wave;
+  const weights = mixForWave(wave);
+  world.spawnQueue = [];
+  for (let i = 0; i < count; i++) world.spawnQueue.push(world.rng.weighted(weights));
+  world.spawnTimer = 0.4;
+  world.wavePhase = 'banner';
+  world.bannerTimer = WAVE.bannerTime;
+  world.events.push('waveStart');
+}
+
+function spawnInterval(wave) {
+  return Math.max(WAVE.spawnIntervalMin, WAVE.spawnIntervalBase - WAVE.spawnIntervalStep * (wave - 1));
+}
+
+function edgeSpawnPoint(rng) {
+  const edge = rng.int(0, 3);
+  const margin = 30;
+  if (edge === 0) return { x: rng.range(0, VIEW_W), y: -margin };
+  if (edge === 1) return { x: VIEW_W + margin, y: rng.range(0, VIEW_H) };
+  if (edge === 2) return { x: rng.range(0, VIEW_W), y: VIEW_H + margin };
+  return { x: -margin, y: rng.range(0, VIEW_H) };
+}
+
+export function spawnEnemy(world, type, at) {
+  const spec = ENEMIES[type];
+  const point = at ?? edgeSpawnPoint(world.rng);
+  const speedScale = 1 + (world.wave - 1) * WAVE.speedScalePerWave;
+  const enemy = {
+    type,
+    x: point.x,
+    y: point.y,
+    vx: 0,
+    vy: 0,
+    r: spec.radius,
+    hp: spec.hp,
+    maxHp: spec.hp,
+    speed: spec.speed * speedScale * world.rng.range(0.9, 1.1),
+    score: spec.score,
+    damage: spec.damage,
+    color: spec.color,
+    phase: world.rng.range(0, Math.PI * 2),
+    hitFlash: 0,
+    mode: 'stalk', // darter only: stalk | telegraph | dash | recover
+    modeTimer: DARTER.stalkTime,
+    dashVx: 0,
+    dashVy: 0,
+    aimX: 0,
+    aimY: 0,
+  };
+  world.enemies.push(enemy);
+  return enemy;
+}
+
+function burst(world, x, y, color, count, speed, size) {
+  for (let i = 0; i < count; i++) {
+    const a = world.rng.angle();
+    const v = world.rng.range(speed * 0.25, speed);
+    const life = world.rng.range(0.25, 0.7);
+    world.particles.push({
+      x, y,
+      vx: Math.cos(a) * v,
+      vy: Math.sin(a) * v,
+      life,
+      maxLife: life,
+      size: world.rng.range(size * 0.5, size),
+      color,
+      drag: 3.2,
+    });
   }
+}
 
-  function setBanner(text, sub, seconds) {
-    state.banner.text = text;
-    state.banner.sub = sub;
-    state.banner.timer = seconds;
+function popup(world, x, y, text, color, size = 20) {
+  world.popups.push({ x, y, text, color, size, life: 0.9, maxLife: 0.9 });
+}
+
+function resetCombo(world) {
+  world.comboCount = 0;
+  world.multiplier = 1;
+  world.comboTimer = 0;
+}
+
+function registerKill(world, enemy) {
+  world.kills += 1;
+  world.comboCount += 1;
+  world.multiplier = Math.min(COMBO.maxMultiplier, 1 + Math.floor(world.comboCount / COMBO.killsPerStep));
+  world.comboTimer = COMBO.window;
+  const gained = enemy.score * world.multiplier;
+  world.score += gained;
+  popup(world, enemy.x, enemy.y - enemy.r - 6, `+${gained}`, COLORS.playerBright, enemy.type === 'brute' ? 26 : 19);
+  const spec = ENEMIES[enemy.type];
+  for (let i = 0; i < spec.embers; i++) {
+    const a = world.rng.angle();
+    const v = world.rng.range(30, 110);
+    world.embers.push({
+      x: enemy.x,
+      y: enemy.y,
+      vx: Math.cos(a) * v,
+      vy: Math.sin(a) * v,
+      r: EMBER.radius,
+      life: EMBER.life,
+      phase: world.rng.range(0, Math.PI * 2),
+    });
   }
+  burst(world, enemy.x, enemy.y, enemy.color, enemy.type === 'brute' ? 26 : 12, enemy.type === 'brute' ? 260 : 190, 3.4);
+  world.events.push('explosion');
+  if (enemy.type === 'brute') world.shake = Math.max(world.shake, 5);
+}
 
-  function startWave(wave) {
-    state.wave = wave;
-    state.budget = WAVE.baseBudget + WAVE.budgetPerWave * (wave - 1);
-    state.phase = 'banner';
-    state.phaseTimer = 1.5;
-    state.spawnTimer = 0.4;
-    setBanner(`WAVE ${wave}`, wave === 1 ? 'Defend the Ember Core' : '', 1.5);
+function damageCore(world, enemy) {
+  world.core.integrity = Math.max(0, world.core.integrity - enemy.damage);
+  burst(world, enemy.x, enemy.y, COLORS.coreEdge, 16, 220, 3.6);
+  popup(world, world.core.x, world.core.y - world.core.r - 18, `-${enemy.damage} CORE`, COLORS.danger, 22);
+  world.shake = Math.max(world.shake, 7);
+  world.events.push('coreHit');
+  resetCombo(world);
+  if (world.core.integrity <= 0) endGame(world);
+}
+
+function damagePlayer(world, enemy) {
+  const p = world.player;
+  p.lives -= 1;
+  p.invuln = PLAYER.invulnTime;
+  const dx = p.x - enemy.x;
+  const dy = p.y - enemy.y;
+  const len = Math.hypot(dx, dy) || 1;
+  p.vx += (dx / len) * PLAYER.knockback;
+  p.vy += (dy / len) * PLAYER.knockback;
+  burst(world, p.x, p.y, COLORS.player, 18, 240, 3.4);
+  popup(world, p.x, p.y - 26, 'SHIP HIT!', COLORS.danger, 22);
+  world.shake = Math.max(world.shake, 8);
+  world.events.push('playerHit');
+  resetCombo(world);
+  if (p.lives <= 0) endGame(world);
+}
+
+function endGame(world) {
+  if (world.state === 'over') return;
+  world.state = 'over';
+  world.finalScore = world.score;
+  world.waveReached = world.wave;
+  if (world.score > world.best) {
+    world.best = world.score;
+    saveBest(world.best);
   }
+  burst(world, world.core.x, world.core.y, COLORS.coreMid, 40, 320, 4.5);
+  world.shake = Math.max(world.shake, 10);
+  world.events.push('gameOver');
+}
 
-  function reset() {
-    ship.x = CORE.x; ship.y = CORE.y + 150; ship.vx = 0; ship.vy = 0;
-    ship.angle = -Math.PI / 2; ship.invulnerable = 0; ship.fireTimer = 0;
-    core.integrity = CORE.integrity; core.hitFlash = 0;
-    for (const list of [enemies, bolts, embers, particles, popups]) {
-      for (const item of list) item.active = false;
-    }
-    state.score = 0;
-    state.lives = LIVES;
-    state.kills = 0;
-    state.elapsed = 0;
-    state.combo = 0;
-    state.comboTimer = 0;
-    state.multiplier = 1;
-    state.shake = 0;
-    state.over = false;
-    state.coreDown = false;
-    startWave(1);
-  }
+function moveToward(enemy, tx, ty, speed, dt) {
+  const dx = tx - enemy.x;
+  const dy = ty - enemy.y;
+  const len = Math.hypot(dx, dy) || 1;
+  enemy.vx = (dx / len) * speed;
+  enemy.vy = (dy / len) * speed;
+  enemy.x += enemy.vx * dt;
+  enemy.y += enemy.vy * dt;
+  return len;
+}
 
-  function pickKind() {
-    // Weighted mix that leans harder as waves rise; kinds join at their fromWave.
-    const wave = state.wave;
-    let total = 0;
-    const weights = [];
-    for (const name of KIND_NAMES) {
-      const spec = ENEMIES[name];
-      let weight = 0;
-      if (wave >= spec.fromWave) {
-        if (name === 'mite') weight = 10;
-        else if (name === 'weaver') weight = 3 + wave * 0.4;
-        else if (name === 'brute') weight = 1 + wave * 0.35;
-        else if (name === 'darter') weight = 1.5 + wave * 0.3;
-      }
-      weights.push(weight);
-      total += weight;
-    }
-    let roll = random() * total;
-    for (let index = 0; index < KIND_NAMES.length; index += 1) {
-      roll -= weights[index];
-      if (roll <= 0) return KIND_NAMES[index];
-    }
-    return 'mite';
-  }
+function updateEnemy(world, enemy, dt) {
+  const core = world.core;
+  const player = world.player;
+  enemy.hitFlash = Math.max(0, enemy.hitFlash - dt);
 
-  function spawnEnemy(kind, x, y) {
-    const enemy = free(enemies);
-    if (enemy === null) return;
-    const spec = ENEMIES[kind];
-    enemy.active = true;
-    enemy.kind = kind;
-    enemy.x = x; enemy.y = y;
-    enemy.vx = 0; enemy.vy = 0;
-    enemy.hp = spec.hp;
-    enemy.maxHp = spec.hp;
-    enemy.radius = spec.radius;
-    enemy.phase = random() * TAU;
-    enemy.hitFlash = 0;
-    enemy.mode = 'seek';
-    enemy.modeTimer = 0;
-    enemy.spin = range(random, -1.6, 1.6);
-  }
-
-  function spawnAtEdge() {
-    const margin = 24;
-    const side = Math.floor(random() * 4);
-    let x = 0;
-    let y = 0;
-    if (side === 0) { x = range(random, margin, FIELD.width - margin); y = FIELD.hudHeight + 6; }
-    else if (side === 1) { x = range(random, margin, FIELD.width - margin); y = FIELD.height - 6; }
-    else if (side === 2) { x = 6; y = range(random, FIELD.hudHeight + margin, FIELD.height - margin); }
-    else { x = FIELD.width - 6; y = range(random, FIELD.hudHeight + margin, FIELD.height - margin); }
-    spawnEnemy(pickKind(), x, y);
-  }
-
-  function addCombo() {
-    state.combo += 1;
-    state.comboTimer = COMBO.window;
-    state.multiplier = Math.min(COMBO.maxMultiplier, 1 + Math.floor(state.combo / COMBO.perStep));
-  }
-
-  function dropEmber(x, y) {
-    const ember = free(embers);
-    if (ember === null) return;
-    ember.active = true;
-    ember.x = x; ember.y = y;
-    const angle = random() * TAU;
-    ember.vx = Math.cos(angle) * EMBER.drift;
-    ember.vy = Math.sin(angle) * EMBER.drift;
-    ember.life = EMBER.life;
-  }
-
-  function killEnemy(enemy, events) {
-    const spec = ENEMIES[enemy.kind];
-    enemy.active = false;
-    state.kills += 1;
-    addCombo();
-    const points = spec.score * state.multiplier;
-    state.score += points;
-    popup(enemy.x, enemy.y - enemy.radius, `+${points}`, PALETTE.ember, enemy.kind === 'brute' ? 26 : 19);
-    burst(enemy.x, enemy.y, PALETTE[enemy.kind], enemy.kind === 'brute' ? 34 : 14, 260, 3.4, 0.55);
-    if (enemy.kind === 'brute') {
-      for (let index = 0; index < 3; index += 1) {
-        spawnEnemy('mite', enemy.x + range(random, -16, 16), enemy.y + range(random, -16, 16));
-      }
-      dropEmber(enemy.x, enemy.y);
-      dropEmber(enemy.x + 14, enemy.y);
-      dropEmber(enemy.x - 14, enemy.y);
-      state.shake = Math.min(10, state.shake + 3);
-    } else if (random() < 0.72) {
-      dropEmber(enemy.x, enemy.y);
-    }
-    return events | EVENT_KILL;
-  }
-
-  function hitShip(enemy, events) {
-    enemy.active = false;
-    burst(ship.x, ship.y, PALETTE.ship, 30, 320, 3.6, 0.7);
-    burst(enemy.x, enemy.y, PALETTE[enemy.kind], 12, 240, 3, 0.5);
-    state.lives -= 1;
-    state.combo = 0;
-    state.comboTimer = 0;
-    state.multiplier = 1;
-    state.shake = Math.min(16, state.shake + 9);
-    events |= EVENT_SHIP_HIT;
-    if (state.lives <= 0) {
-      state.over = true;
-      return events | EVENT_OVER;
-    }
-    ship.invulnerable = SHIP.invulnerable;
-    const dx = ship.x - enemy.x;
-    const dy = ship.y - enemy.y;
-    const dist = Math.max(1, Math.hypot(dx, dy));
-    ship.vx += (dx / dist) * 300;
-    ship.vy += (dy / dist) * 300;
-    return events;
-  }
-
-  function hitCore(enemy, events) {
-    const spec = ENEMIES[enemy.kind];
-    enemy.active = false;
-    core.integrity = Math.max(0, core.integrity - spec.coreDamage);
-    core.hitFlash = 0.35;
-    state.shake = Math.min(14, state.shake + 6);
-    burst(CORE.x, CORE.y, PALETTE.core, 18, 280, 3.4, 0.5);
-    burst(enemy.x, enemy.y, PALETTE[enemy.kind], 10, 220, 3, 0.45);
-    popup(CORE.x, CORE.y - CORE.radius - 18, `CORE -${spec.coreDamage}`, PALETTE.danger, 20);
-    events |= EVENT_CORE_HIT;
-    if (core.integrity <= 0) {
-      state.coreDown = true;
-      state.over = true;
-      burst(CORE.x, CORE.y, PALETTE.coreHot, 90, 420, 4.5, 1.1);
-      return events | EVENT_OVER;
-    }
-    return events;
-  }
-
-  function fireBolt(control) {
-    const bolt = free(bolts);
-    if (bolt === null) return false;
-    const dx = control.aimX - ship.x;
-    const dy = control.aimY - ship.y;
-    const dist = Math.max(1, Math.hypot(dx, dy));
-    const spread = range(random, -0.02, 0.02);
-    const cos = Math.cos(spread);
-    const sin = Math.sin(spread);
-    const ux = dx / dist;
-    const uy = dy / dist;
-    bolt.active = true;
-    bolt.x = ship.x + ux * (SHIP.radius + 4);
-    bolt.y = ship.y + uy * (SHIP.radius + 4);
-    bolt.vx = (ux * cos - uy * sin) * SHIP.boltSpeed + ship.vx * 0.25;
-    bolt.vy = (ux * sin + uy * cos) * SHIP.boltSpeed + ship.vy * 0.25;
-    bolt.life = SHIP.boltLife;
-    return true;
-  }
-
-  function steerEnemy(enemy, dt) {
-    const spec = ENEMIES[enemy.kind];
-    const speedScale = 1 + (state.wave - 1) * WAVE.speedPerWave;
-    const toCoreX = CORE.x - enemy.x;
-    const toCoreY = CORE.y - enemy.y;
-    const coreDist = Math.max(1, Math.hypot(toCoreX, toCoreY));
-    let wantX = (toCoreX / coreDist) * spec.speed * speedScale;
-    let wantY = (toCoreY / coreDist) * spec.speed * speedScale;
-
-    if (enemy.kind === 'weaver') {
-      const sway = Math.sin(state.elapsed * 3.1 + enemy.phase) * 120;
-      wantX += (-toCoreY / coreDist) * sway;
-      wantY += (toCoreX / coreDist) * sway;
-    } else if (enemy.kind === 'darter') {
-      const toShipX = ship.x - enemy.x;
-      const toShipY = ship.y - enemy.y;
-      const shipDist = Math.max(1, Math.hypot(toShipX, toShipY));
-      enemy.modeTimer -= dt;
-      if (enemy.mode === 'seek') {
-        wantX = (toShipX / shipDist) * spec.speed * speedScale;
-        wantY = (toShipY / shipDist) * spec.speed * speedScale;
-        if (shipDist < 300) { enemy.mode = 'aim'; enemy.modeTimer = 0.45; }
-      } else if (enemy.mode === 'aim') {
-        wantX = 0; wantY = 0;
-        if (enemy.modeTimer <= 0) {
-          enemy.mode = 'dash';
-          enemy.modeTimer = 0.42;
-          enemy.dashX = (toShipX / shipDist) * 560;
-          enemy.dashY = (toShipY / shipDist) * 560;
-        }
-      } else if (enemy.mode === 'dash') {
-        wantX = enemy.dashX;
-        wantY = enemy.dashY;
-        if (enemy.modeTimer <= 0) { enemy.mode = 'recover'; enemy.modeTimer = 1.1; }
-      } else if (enemy.modeTimer <= 0) {
-        enemy.mode = 'seek';
-      }
-    }
-
-    const blend = enemy.kind === 'darter' && enemy.mode === 'dash' ? 1 : Math.min(1, dt * 3.2);
-    enemy.vx += (wantX - enemy.vx) * blend;
-    enemy.vy += (wantY - enemy.vy) * blend;
+  if (enemy.type === 'mite') {
+    const wobble = Math.sin(world.time * 3.1 + enemy.phase) * 26;
+    const dx = core.x - enemy.x;
+    const dy = core.y - enemy.y;
+    const len = Math.hypot(dx, dy) || 1;
+    enemy.vx = (dx / len) * enemy.speed + (-dy / len) * wobble;
+    enemy.vy = (dy / len) * enemy.speed + (dx / len) * wobble;
     enemy.x += enemy.vx * dt;
     enemy.y += enemy.vy * dt;
-    if (enemy.hitFlash > 0) enemy.hitFlash = Math.max(0, enemy.hitFlash - dt);
-  }
-
-  function separateEnemies() {
-    for (let i = 0; i < enemies.length; i += 1) {
-      const a = enemies[i];
-      if (!a.active) continue;
-      for (let j = i + 1; j < enemies.length; j += 1) {
-        const b = enemies[j];
-        if (!b.active) continue;
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const minDist = (a.radius + b.radius) * 0.82;
-        const distSq = dx * dx + dy * dy;
-        if (distSq > 0.01 && distSq < minDist * minDist) {
-          const dist = Math.sqrt(distSq);
-          const push = ((minDist - dist) / dist) * 0.5;
-          a.x -= dx * push; a.y -= dy * push;
-          b.x += dx * push; b.y += dy * push;
-        }
+  } else if (enemy.type === 'weaver') {
+    const dx = core.x - enemy.x;
+    const dy = core.y - enemy.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const strafe = Math.sin(world.time * 2.2 + enemy.phase) * 120;
+    enemy.vx = (dx / len) * enemy.speed + (-dy / len) * strafe;
+    enemy.vy = (dy / len) * enemy.speed + (dx / len) * strafe;
+    enemy.x += enemy.vx * dt;
+    enemy.y += enemy.vy * dt;
+  } else if (enemy.type === 'brute') {
+    moveToward(enemy, core.x, core.y, enemy.speed, dt);
+  } else if (enemy.type === 'darter') {
+    enemy.modeTimer -= dt;
+    if (enemy.mode === 'stalk') {
+      moveToward(enemy, core.x, core.y, enemy.speed * 0.55, dt);
+      if (enemy.modeTimer <= 0) {
+        // Dash at whichever target is closer: the ship or the core.
+        const toPlayer = Math.hypot(player.x - enemy.x, player.y - enemy.y);
+        const toCore = Math.hypot(core.x - enemy.x, core.y - enemy.y);
+        const target = toPlayer < toCore ? player : core;
+        enemy.aimX = target.x;
+        enemy.aimY = target.y;
+        enemy.mode = 'telegraph';
+        enemy.modeTimer = DARTER.telegraphTime;
+      }
+    } else if (enemy.mode === 'telegraph') {
+      enemy.vx = 0;
+      enemy.vy = 0;
+      if (enemy.modeTimer <= 0) {
+        const dx = enemy.aimX - enemy.x;
+        const dy = enemy.aimY - enemy.y;
+        const len = Math.hypot(dx, dy) || 1;
+        enemy.dashVx = (dx / len) * DARTER.dashSpeed;
+        enemy.dashVy = (dy / len) * DARTER.dashSpeed;
+        enemy.mode = 'dash';
+        enemy.modeTimer = DARTER.dashTime;
+      }
+    } else if (enemy.mode === 'dash') {
+      enemy.vx = enemy.dashVx;
+      enemy.vy = enemy.dashVy;
+      enemy.x += enemy.vx * dt;
+      enemy.y += enemy.vy * dt;
+      if (enemy.modeTimer <= 0) {
+        enemy.mode = 'recover';
+        enemy.modeTimer = DARTER.recoverTime;
+      }
+    } else {
+      moveToward(enemy, core.x, core.y, enemy.speed * 0.4, dt);
+      if (enemy.modeTimer <= 0) {
+        enemy.mode = 'stalk';
+        enemy.modeTimer = DARTER.stalkTime;
       }
     }
   }
+}
 
-  function aliveEnemies() {
-    let count = 0;
-    for (const enemy of enemies) if (enemy.active) count += 1;
-    return count;
+function updatePlayer(world, frame, dt) {
+  const p = world.player;
+  p.fireCd = Math.max(0, p.fireCd - dt);
+  p.invuln = Math.max(0, p.invuln - dt);
+  p.muzzle = Math.max(0, p.muzzle - dt);
+
+  p.vx += frame.mx * PLAYER.accel * dt;
+  p.vy += frame.my * PLAYER.accel * dt;
+  const damp = Math.exp(-PLAYER.damping * dt);
+  p.vx *= damp;
+  p.vy *= damp;
+  const speed = Math.hypot(p.vx, p.vy);
+  if (speed > PLAYER.maxSpeed) {
+    p.vx = (p.vx / speed) * PLAYER.maxSpeed;
+    p.vy = (p.vy / speed) * PLAYER.maxSpeed;
+  }
+  p.x += p.vx * dt;
+  p.y += p.vy * dt;
+  p.x = Math.max(p.r + 4, Math.min(VIEW_W - p.r - 4, p.x));
+  p.y = Math.max(p.r + 4, Math.min(VIEW_H - p.r - 4, p.y));
+
+  // The core is solid: slide around it instead of overlapping.
+  const cdx = p.x - world.core.x;
+  const cdy = p.y - world.core.y;
+  const cdist = Math.hypot(cdx, cdy);
+  const minDist = world.core.r + p.r + 2;
+  if (cdist < minDist && cdist > 0) {
+    p.x = world.core.x + (cdx / cdist) * minDist;
+    p.y = world.core.y + (cdy / cdist) * minDist;
   }
 
-  /**
-   * One fixed step. `control` is { moveX, moveY, aimX, aimY, firing }. With `harmless` set
-   * (the title screen's backdrop) shapes drift to the core and burst without harming it, and
-   * the ship stays away.
-   */
-  function step(dt, control, harmless) {
-    let events = 0;
-    state.elapsed += dt;
-    core.pulse += dt;
-    if (core.hitFlash > 0) core.hitFlash = Math.max(0, core.hitFlash - dt);
-    if (state.shake > 0) state.shake = Math.max(0, state.shake - dt * 26);
-    if (state.banner.timer > 0) state.banner.timer = Math.max(0, state.banner.timer - dt);
+  p.angle = Math.atan2(frame.aimY - p.y, frame.aimX - p.x);
 
-    if (harmless) {
-      state.spawnTimer -= dt;
-      if (state.spawnTimer <= 0) {
-        spawnAtEdge();
-        state.spawnTimer = 0.9;
+  // Engine trail: remember recent positions for the renderer.
+  p.trail.push({ x: p.x, y: p.y, life: 0.28 });
+  if (p.trail.length > 18) p.trail.shift();
+  for (const t of p.trail) t.life -= dt;
+  p.trail = p.trail.filter((t) => t.life > 0);
+
+  if (frame.fire && p.fireCd <= 0) {
+    p.fireCd = PLAYER.fireInterval;
+    p.muzzle = 0.05;
+    const a = p.angle + world.rng.range(-BULLET.spread, BULLET.spread);
+    world.bullets.push({
+      x: p.x + Math.cos(p.angle) * (p.r + 4),
+      y: p.y + Math.sin(p.angle) * (p.r + 4),
+      vx: Math.cos(a) * BULLET.speed + p.vx * 0.25,
+      vy: Math.sin(a) * BULLET.speed + p.vy * 0.25,
+      r: BULLET.radius,
+      life: BULLET.life,
+    });
+    world.events.push('shoot');
+  }
+}
+
+function updateBullets(world, dt) {
+  const survivors = [];
+  for (const b of world.bullets) {
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.life -= dt;
+    if (b.life <= 0 || b.x < -20 || b.x > VIEW_W + 20 || b.y < -20 || b.y > VIEW_H + 20) continue;
+    let consumed = false;
+    for (const e of world.enemies) {
+      if (e.hp <= 0) continue;
+      const d = Math.hypot(e.x - b.x, e.y - b.y);
+      if (d <= e.r + b.r) {
+        e.hp -= 1;
+        e.hitFlash = 0.09;
+        burst(world, b.x, b.y, COLORS.bullet, 3, 120, 2.2);
+        world.events.push('hit');
+        consumed = true;
+        if (e.hp <= 0) registerKill(world, e);
+        break;
       }
-      for (const enemy of enemies) {
-        if (!enemy.active) continue;
-        steerEnemy(enemy, dt);
-        if (Math.hypot(CORE.x - enemy.x, CORE.y - enemy.y) < CORE.radius + enemy.radius * 0.5) {
-          enemy.active = false;
-          burst(enemy.x, enemy.y, PALETTE[enemy.kind], 8, 160, 2.6, 0.5);
+    }
+    if (!consumed) survivors.push(b);
+  }
+  world.bullets = survivors;
+  world.enemies = world.enemies.filter((e) => e.hp > 0);
+}
+
+function updateEmbers(world, dt) {
+  const p = world.player;
+  const survivors = [];
+  for (const ember of world.embers) {
+    ember.life -= dt;
+    if (ember.life <= 0) continue;
+    const dx = p.x - ember.x;
+    const dy = p.y - ember.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    if (dist < EMBER.magnetRadius) {
+      ember.vx += (dx / dist) * EMBER.magnetAccel * dt;
+      ember.vy += (dy / dist) * EMBER.magnetAccel * dt;
+    }
+    ember.vx *= Math.exp(-2.2 * dt);
+    ember.vy *= Math.exp(-2.2 * dt);
+    ember.x += ember.vx * dt;
+    ember.y += ember.vy * dt;
+    if (dist <= EMBER.collectRadius + p.r * 0.4) {
+      const gained = EMBER.score * world.multiplier;
+      world.score += gained;
+      world.comboTimer = Math.min(COMBO.window, world.comboTimer + COMBO.emberTimeBonus);
+      world.emberBank += 1;
+      popup(world, ember.x, ember.y - 10, `+${gained}`, COLORS.ember, 15);
+      if (world.emberBank >= EMBER.bankForRepair) {
+        world.emberBank = 0;
+        if (world.core.integrity < CORE.startIntegrity) {
+          world.core.integrity = Math.min(CORE.startIntegrity, world.core.integrity + 1);
+          popup(world, world.core.x, world.core.y - world.core.r - 20, '+1 CORE', COLORS.cyan, 18);
         }
       }
-      updateFx(dt);
-      return events;
+      burst(world, ember.x, ember.y, COLORS.ember, 4, 90, 2.4);
+      world.events.push('pickup');
+      continue;
     }
+    survivors.push(ember);
+  }
+  world.embers = survivors;
+}
 
-    if (state.over) {
-      updateFx(dt);
-      return events;
-    }
+function updateFx(world, dt) {
+  for (const particle of world.particles) {
+    particle.life -= dt;
+    particle.x += particle.vx * dt;
+    particle.y += particle.vy * dt;
+    const damp = Math.exp(-particle.drag * dt);
+    particle.vx *= damp;
+    particle.vy *= damp;
+  }
+  world.particles = world.particles.filter((p) => p.life > 0);
 
-    // Combo decay.
-    if (state.comboTimer > 0) {
-      state.comboTimer -= dt;
-      if (state.comboTimer <= 0) {
-        state.combo = 0;
-        state.multiplier = 1;
-      }
-    }
+  for (const pop of world.popups) {
+    pop.life -= dt;
+    pop.y -= 42 * dt;
+  }
+  world.popups = world.popups.filter((p) => p.life > 0);
 
-    // Ship movement: thrust, drag, clamp inside the arena below the HUD.
-    const thrustLength = Math.hypot(control.moveX, control.moveY);
-    ship.thrusting = thrustLength > 0;
-    if (thrustLength > 0) {
-      ship.vx += (control.moveX / thrustLength) * SHIP.accel * dt;
-      ship.vy += (control.moveY / thrustLength) * SHIP.accel * dt;
-    }
-    const dragFactor = Math.max(0, 1 - SHIP.drag * dt);
-    ship.vx *= dragFactor;
-    ship.vy *= dragFactor;
-    const speed = Math.hypot(ship.vx, ship.vy);
-    if (speed > SHIP.maxSpeed) {
-      ship.vx = (ship.vx / speed) * SHIP.maxSpeed;
-      ship.vy = (ship.vy / speed) * SHIP.maxSpeed;
-    }
-    ship.x += ship.vx * dt;
-    ship.y += ship.vy * dt;
-    ship.x = Math.max(SHIP.radius, Math.min(FIELD.width - SHIP.radius, ship.x));
-    ship.y = Math.max(FIELD.hudHeight + SHIP.radius, Math.min(FIELD.height - SHIP.radius, ship.y));
-    ship.angle = Math.atan2(control.aimY - ship.y, control.aimX - ship.x);
-    if (ship.invulnerable > 0) ship.invulnerable = Math.max(0, ship.invulnerable - dt);
-    if (ship.thrusting && random() < 0.75) {
-      const back = ship.angle + Math.PI + range(random, -0.4, 0.4);
-      const p = free(particles);
-      if (p !== null) {
-        p.active = true;
-        p.x = ship.x - Math.cos(ship.angle) * SHIP.radius;
-        p.y = ship.y - Math.sin(ship.angle) * SHIP.radius;
-        p.vx = Math.cos(back) * 90;
-        p.vy = Math.sin(back) * 90;
-        p.maxLife = 0.32;
-        p.life = p.maxLife;
-        p.size = 2.6;
-        p.color = PALETTE.ship;
-        p.drag = 3;
-      }
-    }
+  world.core.pulseTimer -= dt;
+  if (world.core.pulseTimer <= 0) {
+    world.core.pulseTimer = CORE.pulseEvery;
+    world.rings.push({ r: world.core.r + 4, alpha: 0.5 });
+  }
+  for (const ring of world.rings) {
+    ring.r += 90 * dt;
+    ring.alpha -= dt * 0.55;
+  }
+  world.rings = world.rings.filter((r) => r.alpha > 0);
 
-    // Firing.
-    ship.fireTimer -= dt;
-    if (control.firing && ship.fireTimer <= 0) {
-      if (fireBolt(control)) events |= EVENT_SHOOT;
-      ship.fireTimer = SHIP.fireInterval;
-    }
-
-    // Wave flow.
-    if (state.phase === 'banner') {
-      state.phaseTimer -= dt;
-      if (state.phaseTimer <= 0) state.phase = 'spawning';
-    } else if (state.phase === 'spawning') {
-      if (state.budget > 0) {
-        state.spawnTimer -= dt;
-        if (state.spawnTimer <= 0) {
-          spawnAtEdge();
-          state.budget -= 1;
-          const interval = Math.max(WAVE.minInterval, WAVE.spawnInterval * WAVE.intervalScale ** (state.wave - 1));
-          state.spawnTimer += interval * range(random, 0.7, 1.3);
-        }
-      } else if (aliveEnemies() === 0) {
-        const bonus = WAVE.clearBonusPerWave * state.wave + Math.round(core.integrity);
-        state.score += bonus;
-        setBanner('WAVE CLEARED', `+${bonus}`, WAVE.lullSeconds);
-        state.phase = 'lull';
-        state.phaseTimer = WAVE.lullSeconds;
-        events |= EVENT_WAVE_CLEAR;
-      }
-    } else if (state.phase === 'lull') {
-      state.phaseTimer -= dt;
-      if (state.phaseTimer <= 0) {
-        startWave(state.wave + 1);
-        events |= EVENT_WAVE;
-      }
-    }
-
-    // Enemies.
-    for (const enemy of enemies) {
-      if (!enemy.active) continue;
-      steerEnemy(enemy, dt);
-    }
-    separateEnemies();
-
-    // Bolts vs enemies.
-    for (const bolt of bolts) {
-      if (!bolt.active) continue;
-      bolt.x += bolt.vx * dt;
-      bolt.y += bolt.vy * dt;
-      bolt.life -= dt;
-      if (bolt.life <= 0 || bolt.x < -20 || bolt.x > FIELD.width + 20 || bolt.y < FIELD.hudHeight - 20 || bolt.y > FIELD.height + 20) {
-        bolt.active = false;
-        continue;
-      }
-      for (const enemy of enemies) {
-        if (!enemy.active) continue;
-        const dx = enemy.x - bolt.x;
-        const dy = enemy.y - bolt.y;
-        const reach = enemy.radius + 4;
-        if (dx * dx + dy * dy <= reach * reach) {
-          bolt.active = false;
-          enemy.hp -= 1;
-          enemy.hitFlash = 0.09;
-          enemy.vx += bolt.vx * 0.06;
-          enemy.vy += bolt.vy * 0.06;
-          if (enemy.hp <= 0) events = killEnemy(enemy, events);
-          else burst(bolt.x, bolt.y, PALETTE[enemy.kind], 3, 150, 2.2, 0.3);
-          break;
-        }
-      }
-    }
-
-    // Enemies vs ship and core.
-    for (const enemy of enemies) {
-      if (!enemy.active) continue;
-      const coreDist = Math.hypot(CORE.x - enemy.x, CORE.y - enemy.y);
-      if (coreDist < CORE.radius + enemy.radius * 0.55) {
-        events = hitCore(enemy, events);
-        if (state.over) break;
-        continue;
-      }
-      if (ship.invulnerable === 0) {
-        const shipDist = Math.hypot(ship.x - enemy.x, ship.y - enemy.y);
-        if (shipDist < SHIP.radius + enemy.radius * 0.8) {
-          events = hitShip(enemy, events);
-          if (state.over) break;
-        }
-      }
-    }
-
-    // Embers.
-    for (const ember of embers) {
-      if (!ember.active) continue;
-      ember.life -= dt;
-      if (ember.life <= 0) {
-        ember.active = false;
-        continue;
-      }
-      const dx = ship.x - ember.x;
-      const dy = ship.y - ember.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist < EMBER.magnet) {
-        ember.vx += (dx / Math.max(1, dist)) * 900 * dt;
-        ember.vy += (dy / Math.max(1, dist)) * 900 * dt;
-      }
-      ember.vx *= Math.max(0, 1 - 1.6 * dt);
-      ember.vy *= Math.max(0, 1 - 1.6 * dt);
-      ember.x += ember.vx * dt;
-      ember.y += ember.vy * dt;
-      if (dist < SHIP.radius + EMBER.radius + 5) {
-        ember.active = false;
-        addCombo();
-        const points = COMBO.emberScore * state.multiplier;
-        state.score += points;
-        popup(ember.x, ember.y - 10, `+${points}`, PALETTE.ember, 16);
-        burst(ember.x, ember.y, PALETTE.ember, 5, 120, 2.2, 0.35);
-        events |= EVENT_EMBER;
-      }
-    }
-
-    updateFx(dt);
-    return events;
+  for (const star of world.stars) {
+    star.y += 6 * star.depth * dt;
+    star.x -= 3 * star.depth * dt;
+    if (star.y > VIEW_H + 2) star.y = -2;
+    if (star.x < -2) star.x = VIEW_W + 2;
   }
 
-  function updateFx(dt) {
-    for (const p of particles) {
-      if (!p.active) continue;
-      p.life -= dt;
-      if (p.life <= 0) {
-        p.active = false;
-        continue;
-      }
-      const dragFactor = Math.max(0, 1 - p.drag * dt);
-      p.vx *= dragFactor;
-      p.vy *= dragFactor;
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
+  world.shake = Math.max(0, world.shake - dt * 26);
+}
+
+export function update(world, frame, dt) {
+  world.time += dt;
+
+  if (world.state === 'title' || world.state === 'over') {
+    updateFx(world, dt);
+    // Keep leftover enemies drifting on the game-over screen for atmosphere.
+    if (world.state === 'over') {
+      for (const e of world.enemies) updateEnemy(world, e, dt * 0.35);
     }
-    for (const item of popups) {
-      if (!item.active) continue;
-      item.life -= dt;
-      item.y -= 42 * dt;
-      if (item.life <= 0) item.active = false;
+    return;
+  }
+  if (world.state !== 'playing') return;
+
+  // Wave flow: banner, then spawning until the queue drains.
+  if (world.wavePhase === 'banner') {
+    world.bannerTimer -= dt;
+    if (world.bannerTimer <= 0) world.wavePhase = 'fighting';
+  } else if (world.spawnQueue.length > 0) {
+    world.spawnTimer -= dt;
+    if (world.spawnTimer <= 0) {
+      world.spawnTimer = spawnInterval(world.wave);
+      spawnEnemy(world, world.spawnQueue.shift());
     }
   }
 
-  reset();
-  return { state, reset, step };
+  updatePlayer(world, frame, dt);
+  for (const e of world.enemies) updateEnemy(world, e, dt);
+  updateBullets(world, dt);
+  updateEmbers(world, dt);
+
+  // Contacts: enemies that reach the core or the ship.
+  const stillAlive = [];
+  for (const e of world.enemies) {
+    const coreDist = Math.hypot(e.x - world.core.x, e.y - world.core.y);
+    if (coreDist <= world.core.r + e.r * 0.8) {
+      damageCore(world, e);
+      continue;
+    }
+    const p = world.player;
+    const playerDist = Math.hypot(e.x - p.x, e.y - p.y);
+    if (playerDist <= e.r + p.r && p.invuln <= 0) {
+      damagePlayer(world, e);
+      continue;
+    }
+    stillAlive.push(e);
+  }
+  world.enemies = stillAlive;
+  if (world.state !== 'playing') {
+    updateFx(world, dt);
+    return;
+  }
+
+  // Combo decay.
+  if (world.comboTimer > 0) {
+    world.comboTimer -= dt;
+    if (world.comboTimer <= 0) resetCombo(world);
+  }
+
+  // Wave cleared?
+  if (world.wavePhase === 'fighting' && world.spawnQueue.length === 0 && world.enemies.length === 0) {
+    const bonus = WAVE.clearBonusPerWave * world.wave;
+    world.score += bonus;
+    popup(world, VIEW_W / 2, VIEW_H / 2 - 90, `WAVE ${world.wave} CLEAR  +${bonus}`, COLORS.cyan, 26);
+    beginWave(world, world.wave + 1);
+  }
+
+  updateFx(world, dt);
 }

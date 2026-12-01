@@ -1,90 +1,115 @@
-// Keyboard and mouse input. Movement keys give an 8-way thrust vector; the mouse position is
-// the aim point (converted to field coordinates by the caller); holding the mouse button or
-// Space fires. One-shot presses (confirm, pause, mute) are queued as bit flags and taken once
-// by the loop, so a press between two frames is never lost and never counted twice.
+// Keyboard + mouse input for EMBERCORE. Tracks held keys, one-shot presses
+// and the mouse in canvas coordinates (the canvas is 1280x720 internally and
+// CSS-scaled, so pointer positions are mapped back into game space).
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_MUTE = 4;
+const GAME_KEYS = new Set([
+  'KeyW', 'KeyA', 'KeyS', 'KeyD',
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+  'Space', 'KeyP', 'KeyR', 'Enter', 'Escape',
+]);
 
-const UP = new Set(['ArrowUp', 'KeyW']);
-const DOWN = new Set(['ArrowDown', 'KeyS']);
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const CONFIRM = new Set(['Space', 'Enter']);
-const PAUSE = new Set(['KeyP', 'Escape']);
-const MUTE = new Set(['KeyM']);
-
-export function createInput(target) {
+export function createInput(canvas, viewW, viewH) {
   const held = new Set();
-  let actions = 0;
-  let mouseX = 0;
-  let mouseY = 0;
-  let mouseDown = false;
-  let spaceDown = false;
+  const pressed = new Set();
+  const state = {
+    mouseX: viewW / 2,
+    mouseY: viewH / 3,
+    mouseDown: false,
+    clicked: false,
+    anyGesture: false,
+  };
 
-  window.addEventListener('keydown', (event) => {
-    if (UP.has(event.code) || DOWN.has(event.code) || LEFT.has(event.code) || RIGHT.has(event.code)) {
-      held.add(event.code);
-    } else if (CONFIRM.has(event.code)) {
-      spaceDown = true;
-      if (!event.repeat) actions |= ACTION_CONFIRM;
-    } else if (PAUSE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_PAUSE;
-    } else if (MUTE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_MUTE;
-    } else return;
-    event.preventDefault();
-  });
-  window.addEventListener('keyup', (event) => {
-    held.delete(event.code);
-    if (CONFIRM.has(event.code)) spaceDown = false;
-  });
-  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
-  window.addEventListener('blur', () => {
-    held.clear();
-    mouseDown = false;
-    spaceDown = false;
-  });
-  target.addEventListener('pointermove', (event) => {
-    mouseX = event.clientX;
-    mouseY = event.clientY;
-  });
-  target.addEventListener('pointerdown', (event) => {
-    mouseX = event.clientX;
-    mouseY = event.clientY;
-    mouseDown = true;
-    actions |= ACTION_CONFIRM;
-  });
-  window.addEventListener('pointerup', () => {
-    mouseDown = false;
-  });
-
-  function axis(negative, positive) {
-    let value = 0;
-    for (const code of negative) if (held.has(code)) value -= 1;
-    for (const code of positive) if (held.has(code)) value += 1;
-    return Math.max(-1, Math.min(1, value));
+  function onKeyDown(event) {
+    if (GAME_KEYS.has(event.code)) event.preventDefault();
+    if (!event.repeat) pressed.add(event.code);
+    held.add(event.code);
+    state.anyGesture = true;
   }
 
+  function onKeyUp(event) {
+    held.delete(event.code);
+  }
+
+  function toGameCoords(event) {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = viewW / Math.max(1, rect.width);
+    const scaleY = viewH / Math.max(1, rect.height);
+    state.mouseX = (event.clientX - rect.left) * scaleX;
+    state.mouseY = (event.clientY - rect.top) * scaleY;
+  }
+
+  function onMouseMove(event) {
+    toGameCoords(event);
+  }
+
+  function onMouseDown(event) {
+    toGameCoords(event);
+    state.mouseDown = true;
+    state.clicked = true;
+    state.anyGesture = true;
+  }
+
+  function onMouseUp() {
+    state.mouseDown = false;
+  }
+
+  function onBlur() {
+    held.clear();
+    state.mouseDown = false;
+  }
+
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('mousemove', onMouseMove);
+  window.addEventListener('mousedown', onMouseDown);
+  window.addEventListener('mouseup', onMouseUp);
+  window.addEventListener('blur', onBlur);
+
   return {
-    /** The thrust vector from the held movement keys, each axis -1, 0 or 1. */
-    thrust() {
-      return { x: axis(LEFT, RIGHT), y: axis(UP, DOWN) };
+    state,
+    isDown(...codes) {
+      return codes.some((code) => held.has(code));
     },
-    /** The mouse position in client coordinates; the caller maps it into the field. */
-    mouseClient() {
-      return { x: mouseX, y: mouseY };
+    // True exactly once per physical press.
+    consumePress(...codes) {
+      for (const code of codes) {
+        if (pressed.has(code)) {
+          pressed.delete(code);
+          return true;
+        }
+      }
+      return false;
     },
-    /** True while the mouse button or Space is held: the ship fires. */
-    firing() {
-      return mouseDown || spaceDown;
+    consumeClick() {
+      const was = state.clicked;
+      state.clicked = false;
+      return was;
     },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
+    // Snapshot the controls as one frame of intent for world.update.
+    frame() {
+      let mx = 0;
+      let my = 0;
+      if (held.has('KeyA') || held.has('ArrowLeft')) mx -= 1;
+      if (held.has('KeyD') || held.has('ArrowRight')) mx += 1;
+      if (held.has('KeyW') || held.has('ArrowUp')) my -= 1;
+      if (held.has('KeyS') || held.has('ArrowDown')) my += 1;
+      const len = Math.hypot(mx, my);
+      if (len > 0) {
+        mx /= len;
+        my /= len;
+      }
+      return {
+        mx,
+        my,
+        aimX: state.mouseX,
+        aimY: state.mouseY,
+        fire: state.mouseDown || held.has('Space'),
+      };
+    },
+    // Drop one-shot presses that accumulated while another state handled them.
+    flushPresses() {
+      pressed.clear();
+      state.clicked = false;
     },
   };
 }
