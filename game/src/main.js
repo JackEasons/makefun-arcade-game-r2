@@ -35,12 +35,27 @@ function drainEvents() {
     else if (event === 'waveStart') sound.waveStart();
     else if (event === 'gameOver') sound.gameOver();
     else if (event === 'uiStart') sound.uiStart();
+    else if (event === 'powerup') sound.powerup();
+    else if (event === 'shieldHit') sound.shieldHit();
+    else if (event === 'bossIn') sound.bossIn();
+    else if (event === 'bossFire') sound.bossFire();
+    else if (event === 'bossDown') sound.bossDown();
   }
   world.events.length = 0;
 }
 
+let previousState = world.state;
+
 function handleTransitions() {
   if (input.state.anyGesture) unlockAudio();
+
+  // Entering game over must swallow the click that was held down to fire:
+  // without this flush, a mouse player's stale click restarts the game in
+  // the same frame the core dies and the final score is never seen.
+  if (world.state === 'over' && previousState !== 'over') {
+    input.flushPresses();
+  }
+  previousState = world.state;
 
   if (world.state === 'title') {
     if (input.consumeClick() || input.consumePress('Space', 'Enter')) {

@@ -1,9 +1,13 @@
-// EMBERCORE simulation: player lantern-ship, the Ember Core, four enemy
-// types, bullets, embers, combo scoring, waves and particles. Rendering
-// lives in render.js; this file only advances state. update() is called
-// with a fixed dt (1/60) from main.js so play and staged shots agree.
+// EMBERCORE simulation: player lantern-ship, the Ember Core, six enemy
+// kinds (mite, weaver, brute, darter, splitter, warden), player and enemy
+// bullets, embers, power-ups, combo scoring, waves and particles. Boss
+// patterns live in boss.js, power-up drops in powerups.js, rendering in
+// render.js; this file only advances state. update() is called with a
+// fixed dt (1/60) from main.js so play and staged shots agree.
 
-import { BULLET, COLORS, COMBO, CORE, DARTER, EMBER, ENEMIES, PLAYER, VIEW_H, VIEW_W, WAVE, WAVE_MIX } from './config.js';
+import { activeWarden, isBossWave, spawnWarden, updateEnemyBullets, updateWarden } from './boss.js';
+import { BULLET, COLORS, COMBO, CORE, DARTER, EMBER, ENEMIES, ENEMY_BULLET, PLAYER, POWERUPS, SPLITTER, VIEW_H, VIEW_W, WAVE, WAVE_MIX } from './config.js';
+import { maybeDropPowerup, tickPowerupTimers, updatePowerups } from './powerups.js';
 import { makeRng } from './random.js';
 
 const BEST_KEY = 'embercore-best-score';
@@ -28,11 +32,11 @@ function saveBest(value) {
 
 function makeStars(rng) {
   const stars = [];
-  for (let i = 0; i < 150; i++) {
+  for (let i = 0; i < 230; i++) {
     stars.push({
       x: rng.range(0, VIEW_W),
       y: rng.range(0, VIEW_H),
-      size: rng.range(0.6, 2.2),
+      size: rng.range(0.8, 2.8),
       depth: rng.range(0.25, 1),
       tw: rng.range(0, Math.PI * 2),
     });
@@ -51,8 +55,11 @@ export function createWorld(seed) {
     core: { x: CORE.x, y: CORE.y, r: CORE.radius, integrity: CORE.startIntegrity, pulseTimer: 0 },
     enemies: [],
     bullets: [],
+    enemyBullets: [],
     embers: [],
+    powerups: [],
     particles: [],
+    shards: [], // rotating debris triangles from shattered shapes
     popups: [],
     rings: [],
     shockwaves: [], // expanding kill rings drawn additively by the renderer
@@ -67,6 +74,9 @@ export function createWorld(seed) {
     comboTimer: 0,
     emberBank: 0,
     kills: 0,
+    wardensFelled: 0,
+    warden: null,
+    wardenSummons: 0,
     coreFlash: 0, // seconds of red edge-flash left after the core is hit
     repairBeam: 0, // seconds the ship-to-core repair beam stays visible
     wave: 1,
@@ -82,8 +92,8 @@ export function createWorld(seed) {
 
 function freshPlayer() {
   return {
-    x: CORE.x - 170,
-    y: CORE.y + 120,
+    x: CORE.x - 180,
+    y: CORE.y + 130,
     vx: 0,
     vy: 0,
     r: PLAYER.radius,
@@ -93,6 +103,9 @@ function freshPlayer() {
     invuln: 0,
     muzzle: 0,
     trail: [],
+    spreadT: 0,
+    rapidT: 0,
+    shieldT: 0,
   };
 }
 
@@ -102,8 +115,11 @@ export function startGame(world) {
   world.core.pulseTimer = 0;
   world.enemies = [];
   world.bullets = [];
+  world.enemyBullets = [];
   world.embers = [];
+  world.powerups = [];
   world.particles = [];
+  world.shards = [];
   world.popups = [];
   world.rings = [];
   world.shockwaves = [];
@@ -115,6 +131,9 @@ export function startGame(world) {
   world.comboTimer = 0;
   world.emberBank = 0;
   world.kills = 0;
+  world.wardensFelled = 0;
+  world.warden = null;
+  world.wardenSummons = 0;
   world.coreFlash = 0;
   world.repairBeam = 0;
   world.wave = 1;
@@ -136,10 +155,18 @@ function mixForWave(wave) {
 export function beginWave(world, wave) {
   world.wave = wave;
   world.waveReached = Math.max(world.waveReached, wave);
-  const count = WAVE.baseCount + WAVE.perWave * wave;
-  const weights = mixForWave(wave);
   world.spawnQueue = [];
-  for (let i = 0; i < count; i++) world.spawnQueue.push(world.rng.weighted(weights));
+  if (isBossWave(wave)) {
+    // Warden waves: the boss plus a thin escort trickle, so the arena
+    // reads as a duel rather than a swarm.
+    const escort = 4 + wave;
+    const weights = mixForWave(wave);
+    for (let i = 0; i < escort; i++) world.spawnQueue.push(world.rng.weighted(weights));
+  } else {
+    const count = WAVE.baseCount + WAVE.perWave * wave;
+    const weights = mixForWave(wave);
+    for (let i = 0; i < count; i++) world.spawnQueue.push(world.rng.weighted(weights));
+  }
   world.spawnTimer = 0.4;
   world.wavePhase = 'banner';
   world.bannerTimer = WAVE.bannerTime;
@@ -152,7 +179,7 @@ function spawnInterval(wave) {
 
 function edgeSpawnPoint(rng) {
   const edge = rng.int(0, 3);
-  const margin = 30;
+  const margin = 34;
   if (edge === 0) return { x: rng.range(0, VIEW_W), y: -margin };
   if (edge === 1) return { x: VIEW_W + margin, y: rng.range(0, VIEW_H) };
   if (edge === 2) return { x: rng.range(0, VIEW_W), y: VIEW_H + margin };
@@ -160,6 +187,7 @@ function edgeSpawnPoint(rng) {
 }
 
 export function spawnEnemy(world, type, at) {
+  if (type === 'warden') return spawnWarden(world);
   const spec = ENEMIES[type];
   const point = at ?? edgeSpawnPoint(world.rng);
   const speedScale = 1 + (world.wave - 1) * WAVE.speedScalePerWave;
@@ -195,7 +223,7 @@ function burst(world, x, y, color, count, speed, size) {
   for (let i = 0; i < count; i++) {
     const a = world.rng.angle();
     const v = world.rng.range(speed * 0.25, speed);
-    const life = world.rng.range(0.25, 0.7);
+    const life = world.rng.range(0.3, 0.8);
     world.particles.push({
       x, y,
       vx: Math.cos(a) * v,
@@ -209,8 +237,31 @@ function burst(world, x, y, color, count, speed, size) {
   }
 }
 
+// Debris shards: small rotating triangles in the dead shape's colour, so an
+// explosion keeps its silhouette for a beat instead of dissolving to dots.
+function shardBurst(world, enemy) {
+  const count = enemy.type === 'warden' ? 22 : enemy.type === 'brute' ? 12 : 6;
+  for (let i = 0; i < count; i++) {
+    const a = world.rng.angle();
+    const v = world.rng.range(60, 260);
+    const life = world.rng.range(0.4, 0.9);
+    world.shards.push({
+      x: enemy.x,
+      y: enemy.y,
+      vx: Math.cos(a) * v,
+      vy: Math.sin(a) * v,
+      rot: world.rng.angle(),
+      spin: world.rng.range(-9, 9),
+      size: world.rng.range(5, enemy.type === 'warden' ? 16 : 11),
+      life,
+      maxLife: life,
+      color: enemy.color,
+    });
+  }
+}
+
 function popup(world, x, y, text, color, size = 20) {
-  world.popups.push({ x, y, text, color, size, life: 0.9, maxLife: 0.9 });
+  world.popups.push({ x, y, text, color, size, life: 0.95, maxLife: 0.95 });
 }
 
 function resetCombo(world) {
@@ -227,7 +278,7 @@ function registerKill(world, enemy) {
   world.maxMultiplier = Math.max(world.maxMultiplier, world.multiplier);
   world.comboTimer = COMBO.window;
   if (world.multiplier > previousMultiplier) {
-    popup(world, world.player.x, world.player.y - 44, `COMBO ×${world.multiplier}!`, COLORS.coreHot, 26);
+    popup(world, world.player.x, world.player.y - 52, `COMBO ×${world.multiplier}!`, COLORS.coreHot, 30);
   }
   // Risk pays: a kill made while the shape is closing on the core earns the
   // core-guard bonus on top of its base score.
@@ -235,15 +286,16 @@ function registerKill(world, enemy) {
   const guarded = coreDist <= CORE.guardRadius;
   const gained = (enemy.score + (guarded ? CORE.guardBonus : 0)) * world.multiplier;
   world.score += gained;
-  popup(world, enemy.x, enemy.y - enemy.r - 8, `+${gained}`, COLORS.playerBright, enemy.type === 'brute' ? 30 : 22);
+  popup(world, enemy.x, enemy.y - enemy.r - 10, `+${gained.toLocaleString('en-US')}`, COLORS.playerBright, enemy.type === 'warden' ? 40 : enemy.type === 'brute' ? 34 : 25);
   if (guarded) {
-    popup(world, enemy.x, enemy.y + enemy.r + 14, 'CORE GUARD!', COLORS.cyan, 17);
+    popup(world, enemy.x, enemy.y + enemy.r + 16, 'CORE GUARD!', COLORS.cyan, 19);
   }
-  world.shockwaves.push({ x: enemy.x, y: enemy.y, r: 6, alpha: 0.85, color: enemy.color, grow: enemy.type === 'brute' ? 340 : 230 });
+  world.shockwaves.push({ x: enemy.x, y: enemy.y, r: 8, alpha: 0.9, color: enemy.color, grow: enemy.type === 'warden' ? 520 : enemy.type === 'brute' ? 380 : 260 });
+  world.shockwaves.push({ x: enemy.x, y: enemy.y, r: 4, alpha: 0.6, color: '#ffffff', grow: enemy.type === 'warden' ? 340 : 190 });
   const spec = ENEMIES[enemy.type];
   for (let i = 0; i < spec.embers; i++) {
     const a = world.rng.angle();
-    const v = world.rng.range(30, 110);
+    const v = world.rng.range(30, 120);
     world.embers.push({
       x: enemy.x,
       y: enemy.y,
@@ -254,17 +306,37 @@ function registerKill(world, enemy) {
       phase: world.rng.range(0, Math.PI * 2),
     });
   }
-  burst(world, enemy.x, enemy.y, enemy.color, enemy.type === 'brute' ? 34 : 16, enemy.type === 'brute' ? 300 : 220, 4.2);
-  burst(world, enemy.x, enemy.y, '#ffffff', 5, 150, 2.6);
+  burst(world, enemy.x, enemy.y, enemy.color, enemy.type === 'warden' ? 70 : enemy.type === 'brute' ? 40 : 20, enemy.type === 'warden' ? 380 : 260, 5);
+  burst(world, enemy.x, enemy.y, '#ffffff', 7, 170, 3);
+  shardBurst(world, enemy);
   world.events.push('explosion');
   if (enemy.type === 'brute') world.shake = Math.max(world.shake, 6);
+  if (enemy.type === 'splitter') {
+    popup(world, enemy.x, enemy.y + enemy.r + 14, 'SPLIT!', '#a6e22e', 19);
+    for (let i = 0; i < SPLITTER.children; i++) {
+      const a = (i * Math.PI * 2) / SPLITTER.children + world.rng.range(-0.3, 0.3);
+      const child = spawnEnemy(world, 'mite', {
+        x: enemy.x + Math.cos(a) * SPLITTER.childSpread,
+        y: enemy.y + Math.sin(a) * SPLITTER.childSpread,
+      });
+      child.spawnT = 0.12;
+    }
+  }
+  if (enemy.type === 'warden') {
+    world.wardensFelled += 1;
+    world.warden = null;
+    world.shake = Math.max(world.shake, 12);
+    popup(world, VIEW_W / 2, VIEW_H / 2 - 120, 'WARDEN SHATTERED!', '#ffe27a', 38);
+    world.events.push('bossDown');
+  }
+  maybeDropPowerup(world, enemy);
 }
 
 function damageCore(world, enemy) {
   world.core.integrity = Math.max(0, world.core.integrity - enemy.damage);
-  burst(world, enemy.x, enemy.y, COLORS.coreEdge, 22, 260, 4.2);
-  world.shockwaves.push({ x: world.core.x, y: world.core.y, r: world.core.r, alpha: 0.9, color: COLORS.danger, grow: 300 });
-  popup(world, world.core.x, world.core.y - world.core.r - 22, `-${enemy.damage} CORE`, COLORS.danger, 26);
+  burst(world, enemy.x, enemy.y, COLORS.coreEdge, 26, 300, 5);
+  world.shockwaves.push({ x: world.core.x, y: world.core.y, r: world.core.r, alpha: 0.9, color: COLORS.danger, grow: 340 });
+  popup(world, world.core.x, world.core.y - world.core.r - 24, `-${enemy.damage} CORE`, COLORS.danger, 28);
   world.coreFlash = 0.45;
   world.shake = Math.max(world.shake, 8);
   world.events.push('coreHit');
@@ -274,6 +346,15 @@ function damageCore(world, enemy) {
 
 function damagePlayer(world, enemy) {
   const p = world.player;
+  if (p.shieldT > 0) {
+    p.shieldT = 0;
+    p.invuln = PLAYER.invulnTime;
+    burst(world, p.x, p.y, '#7dff6a', 24, 280, 4);
+    world.shockwaves.push({ x: p.x, y: p.y, r: 12, alpha: 0.95, color: '#7dff6a', grow: 340 });
+    popup(world, p.x, p.y - 40, 'SHIELD DOWN!', '#7dff6a', 24);
+    world.events.push('shieldHit');
+    return;
+  }
   p.lives -= 1;
   p.invuln = PLAYER.invulnTime;
   const dx = p.x - enemy.x;
@@ -281,8 +362,8 @@ function damagePlayer(world, enemy) {
   const len = Math.hypot(dx, dy) || 1;
   p.vx += (dx / len) * PLAYER.knockback;
   p.vy += (dy / len) * PLAYER.knockback;
-  burst(world, p.x, p.y, COLORS.player, 18, 240, 3.4);
-  popup(world, p.x, p.y - 26, 'SHIP HIT!', COLORS.danger, 22);
+  burst(world, p.x, p.y, COLORS.player, 22, 280, 4);
+  popup(world, p.x, p.y - 34, 'SHIP HIT!', COLORS.danger, 25);
   world.shake = Math.max(world.shake, 8);
   world.events.push('playerHit');
   resetCombo(world);
@@ -298,8 +379,8 @@ function endGame(world) {
     world.best = world.score;
     saveBest(world.best);
   }
-  burst(world, world.core.x, world.core.y, COLORS.coreMid, 55, 360, 5);
-  world.shockwaves.push({ x: world.core.x, y: world.core.y, r: 10, alpha: 1, color: COLORS.coreHot, grow: 420 });
+  burst(world, world.core.x, world.core.y, COLORS.coreMid, 65, 400, 5.5);
+  world.shockwaves.push({ x: world.core.x, y: world.core.y, r: 12, alpha: 1, color: COLORS.coreHot, grow: 460 });
   world.shake = Math.max(world.shake, 11);
   world.events.push('gameOver');
 }
@@ -316,13 +397,17 @@ function moveToward(enemy, tx, ty, speed, dt) {
 }
 
 function updateEnemy(world, enemy, dt) {
+  if (enemy.type === 'warden') {
+    updateWarden(world, enemy, dt);
+    return;
+  }
   const core = world.core;
   const player = world.player;
   enemy.hitFlash = Math.max(0, enemy.hitFlash - dt);
   enemy.spawnT = Math.max(0, enemy.spawnT - dt);
 
   if (enemy.type === 'mite') {
-    const wobble = Math.sin(world.time * 3.1 + enemy.phase) * 26;
+    const wobble = Math.sin(world.time * 3.1 + enemy.phase) * 30;
     const dx = core.x - enemy.x;
     const dy = core.y - enemy.y;
     const len = Math.hypot(dx, dy) || 1;
@@ -334,19 +419,18 @@ function updateEnemy(world, enemy, dt) {
     const dx = core.x - enemy.x;
     const dy = core.y - enemy.y;
     const len = Math.hypot(dx, dy) || 1;
-    const strafe = Math.sin(world.time * 2.2 + enemy.phase) * 120;
+    const strafe = Math.sin(world.time * 2.2 + enemy.phase) * 135;
     enemy.vx = (dx / len) * enemy.speed + (-dy / len) * strafe;
     enemy.vy = (dy / len) * enemy.speed + (dx / len) * strafe;
     enemy.x += enemy.vx * dt;
     enemy.y += enemy.vy * dt;
-  } else if (enemy.type === 'brute') {
+  } else if (enemy.type === 'brute' || enemy.type === 'splitter') {
     moveToward(enemy, core.x, core.y, enemy.speed, dt);
   } else if (enemy.type === 'darter') {
     enemy.modeTimer -= dt;
     if (enemy.mode === 'stalk') {
       moveToward(enemy, core.x, core.y, enemy.speed * 0.55, dt);
       if (enemy.modeTimer <= 0) {
-        // Dash at whichever target is closer: the ship or the core.
         const toPlayer = Math.hypot(player.x - enemy.x, player.y - enemy.y);
         const toCore = Math.hypot(core.x - enemy.x, core.y - enemy.y);
         const target = toPlayer < toCore ? player : core;
@@ -386,11 +470,24 @@ function updateEnemy(world, enemy, dt) {
   }
 }
 
+function fireBullet(world, angle) {
+  const p = world.player;
+  world.bullets.push({
+    x: p.x + Math.cos(p.angle) * (p.r + 8),
+    y: p.y + Math.sin(p.angle) * (p.r + 8),
+    vx: Math.cos(angle) * BULLET.speed + p.vx * 0.25,
+    vy: Math.sin(angle) * BULLET.speed + p.vy * 0.25,
+    r: BULLET.radius,
+    life: BULLET.life,
+  });
+}
+
 function updatePlayer(world, frame, dt) {
   const p = world.player;
   p.fireCd = Math.max(0, p.fireCd - dt);
   p.invuln = Math.max(0, p.invuln - dt);
   p.muzzle = Math.max(0, p.muzzle - dt);
+  tickPowerupTimers(world, dt);
 
   p.vx += frame.mx * PLAYER.accel * dt;
   p.vy += frame.my * PLAYER.accel * dt;
@@ -407,7 +504,6 @@ function updatePlayer(world, frame, dt) {
   p.x = Math.max(p.r + 4, Math.min(VIEW_W - p.r - 4, p.x));
   p.y = Math.max(p.r + 4, Math.min(VIEW_H - p.r - 4, p.y));
 
-  // The core is solid: slide around it instead of overlapping.
   const cdx = p.x - world.core.x;
   const cdy = p.y - world.core.y;
   const cdist = Math.hypot(cdx, cdy);
@@ -419,24 +515,20 @@ function updatePlayer(world, frame, dt) {
 
   p.angle = Math.atan2(frame.aimY - p.y, frame.aimX - p.x);
 
-  // Engine trail: remember recent positions for the renderer.
-  p.trail.push({ x: p.x, y: p.y, life: 0.28 });
-  if (p.trail.length > 18) p.trail.shift();
+  p.trail.push({ x: p.x, y: p.y, life: 0.3 });
+  if (p.trail.length > 20) p.trail.shift();
   for (const t of p.trail) t.life -= dt;
   p.trail = p.trail.filter((t) => t.life > 0);
 
   if (frame.fire && p.fireCd <= 0) {
-    p.fireCd = PLAYER.fireInterval;
+    p.fireCd = PLAYER.fireInterval * (p.rapidT > 0 ? POWERUPS.rapidFactor : 1);
     p.muzzle = 0.05;
-    const a = p.angle + world.rng.range(-BULLET.spread, BULLET.spread);
-    world.bullets.push({
-      x: p.x + Math.cos(p.angle) * (p.r + 4),
-      y: p.y + Math.sin(p.angle) * (p.r + 4),
-      vx: Math.cos(a) * BULLET.speed + p.vx * 0.25,
-      vy: Math.sin(a) * BULLET.speed + p.vy * 0.25,
-      r: BULLET.radius,
-      life: BULLET.life,
-    });
+    const jitter = () => world.rng.range(-BULLET.spread, BULLET.spread);
+    fireBullet(world, p.angle + jitter());
+    if (p.spreadT > 0) {
+      fireBullet(world, p.angle - BULLET.spreadAngle + jitter());
+      fireBullet(world, p.angle + BULLET.spreadAngle + jitter());
+    }
     world.events.push('shoot');
   }
 }
@@ -455,7 +547,7 @@ function updateBullets(world, dt) {
       if (d <= e.r + b.r) {
         e.hp -= 1;
         e.hitFlash = 0.09;
-        burst(world, b.x, b.y, COLORS.bullet, 3, 120, 2.2);
+        burst(world, b.x, b.y, COLORS.bullet, 3, 130, 2.6);
         world.events.push('hit');
         consumed = true;
         if (e.hp <= 0) registerKill(world, e);
@@ -490,16 +582,16 @@ function updateEmbers(world, dt) {
       world.score += gained;
       world.comboTimer = Math.min(COMBO.window, world.comboTimer + COMBO.emberTimeBonus);
       world.emberBank += 1;
-      popup(world, ember.x, ember.y - 10, `+${gained}`, COLORS.ember, 15);
+      popup(world, ember.x, ember.y - 12, `+${gained}`, COLORS.ember, 17);
       if (world.emberBank >= EMBER.bankForRepair) {
         world.emberBank = 0;
         if (world.core.integrity < CORE.startIntegrity) {
           world.core.integrity = Math.min(CORE.startIntegrity, world.core.integrity + 1);
           world.repairBeam = 0.55;
-          popup(world, world.core.x, world.core.y - world.core.r - 24, '+1 CORE', COLORS.cyan, 21);
+          popup(world, world.core.x, world.core.y - world.core.r - 26, '+1 CORE', COLORS.cyan, 23);
         }
       }
-      burst(world, ember.x, ember.y, COLORS.ember, 4, 90, 2.4);
+      burst(world, ember.x, ember.y, COLORS.ember, 5, 100, 2.8);
       world.events.push('pickup');
       continue;
     }
@@ -519,6 +611,17 @@ function updateFx(world, dt) {
   }
   world.particles = world.particles.filter((p) => p.life > 0);
 
+  for (const shard of world.shards) {
+    shard.life -= dt;
+    shard.x += shard.vx * dt;
+    shard.y += shard.vy * dt;
+    shard.rot += shard.spin * dt;
+    const damp = Math.exp(-2.4 * dt);
+    shard.vx *= damp;
+    shard.vy *= damp;
+  }
+  world.shards = world.shards.filter((s) => s.life > 0);
+
   for (const pop of world.popups) {
     pop.life -= dt;
     pop.y -= 42 * dt;
@@ -531,7 +634,7 @@ function updateFx(world, dt) {
     world.rings.push({ r: world.core.r + 4, alpha: 0.5 });
   }
   for (const ring of world.rings) {
-    ring.r += 90 * dt;
+    ring.r += 95 * dt;
     ring.alpha -= dt * 0.55;
   }
   world.rings = world.rings.filter((r) => r.alpha > 0);
@@ -554,12 +657,23 @@ function updateFx(world, dt) {
   world.shake = Math.max(0, world.shake - dt * 26);
 }
 
+function onEnemyBulletHitsPlayer(world, bullet) {
+  damagePlayer(world, bullet);
+}
+
+function onEnemyBulletHitsCore(world, bullet) {
+  world.core.integrity = Math.max(0, world.core.integrity - ENEMY_BULLET.coreDamage);
+  burst(world, bullet.x, bullet.y, COLORS.enemyBullet, 8, 160, 3.4);
+  world.coreFlash = Math.max(world.coreFlash, 0.22);
+  world.events.push('coreHit');
+  if (world.core.integrity <= 0) endGame(world);
+}
+
 export function update(world, frame, dt) {
   world.time += dt;
 
   if (world.state === 'title' || world.state === 'over') {
     updateFx(world, dt);
-    // Keep leftover enemies drifting on the game-over screen for atmosphere.
     if (world.state === 'over') {
       for (const e of world.enemies) updateEnemy(world, e, dt * 0.35);
     }
@@ -567,10 +681,12 @@ export function update(world, frame, dt) {
   }
   if (world.state !== 'playing') return;
 
-  // Wave flow: banner, then spawning until the queue drains.
   if (world.wavePhase === 'banner') {
     world.bannerTimer -= dt;
-    if (world.bannerTimer <= 0) world.wavePhase = 'fighting';
+    if (world.bannerTimer <= 0) {
+      world.wavePhase = 'fighting';
+      if (isBossWave(world.wave) && !activeWarden(world)) spawnWarden(world);
+    }
   } else if (world.spawnQueue.length > 0) {
     world.spawnTimer -= dt;
     if (world.spawnTimer <= 0) {
@@ -581,12 +697,25 @@ export function update(world, frame, dt) {
 
   updatePlayer(world, frame, dt);
   for (const e of world.enemies) updateEnemy(world, e, dt);
+  while (world.wardenSummons > 0) {
+    world.wardenSummons -= 1;
+    const warden = activeWarden(world);
+    if (warden) {
+      const child = spawnEnemy(world, 'mite', { x: warden.x + world.rng.range(-70, 70), y: warden.y + world.rng.range(-70, 70) });
+      child.spawnT = 0.25;
+    }
+  }
   updateBullets(world, dt);
+  updateEnemyBullets(world, dt, onEnemyBulletHitsPlayer, onEnemyBulletHitsCore);
   updateEmbers(world, dt);
+  updatePowerups(world, dt);
 
-  // Contacts: enemies that reach the core or the ship.
   const stillAlive = [];
   for (const e of world.enemies) {
+    if (e.type === 'warden') {
+      stillAlive.push(e);
+      continue;
+    }
     const coreDist = Math.hypot(e.x - world.core.x, e.y - world.core.y);
     if (coreDist <= world.core.r + e.r * 0.8) {
       damageCore(world, e);
@@ -606,18 +735,16 @@ export function update(world, frame, dt) {
     return;
   }
 
-  // Combo decay.
   if (world.comboTimer > 0) {
     world.comboTimer -= dt;
     if (world.comboTimer <= 0) resetCombo(world);
   }
 
-  // Wave cleared?
   if (world.wavePhase === 'fighting' && world.spawnQueue.length === 0 && world.enemies.length === 0) {
     const bonus = WAVE.clearBonusPerWave * world.wave;
     world.score += bonus;
-    popup(world, VIEW_W / 2, VIEW_H / 2 - 100, `WAVE ${world.wave} CLEAR  +${bonus}`, COLORS.cyan, 30);
-    world.shockwaves.push({ x: world.core.x, y: world.core.y, r: world.core.r + 6, alpha: 0.8, color: COLORS.cyan, grow: 260 });
+    popup(world, VIEW_W / 2, VIEW_H / 2 - 110, `WAVE ${world.wave} CLEAR  +${bonus}`, COLORS.cyan, 32);
+    world.shockwaves.push({ x: world.core.x, y: world.core.y, r: world.core.r + 6, alpha: 0.8, color: COLORS.cyan, grow: 280 });
     beginWave(world, world.wave + 1);
   }
 

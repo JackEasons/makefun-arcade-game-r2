@@ -1,13 +1,18 @@
-// Screenshot staging for EMBERCORE. When the page is opened with ?shot=play
-// (or wave / ember / over / title), main.js hands the world here instead of
-// running the live loop: we build a deterministic mid-action scene, step the
-// fixed simulation with scripted input so bullets and particles are in
-// flight, then freeze on the final frame and flag window.__shotReady. Each
-// scene is composed dense and bold so it still reads at thumbnail size:
-// big silhouettes, enemies across the whole frame, explosions mid-burst,
-// and the HUD panels carrying score, wave, ships and core integrity.
+// Screenshot staging for EMBERCORE. When the page is opened with
+// ?shot=cover (or wave / boss / over / title), main.js hands the world here
+// instead of running the live loop: we build a deterministic mid-action
+// scene through the game's own spawn and update functions, step the fixed
+// simulation with scripted input so bullets and particles are in flight,
+// then compose the frozen frame and flag window.__shotReady.
+//
+// Round-3 staging rules, learned from the round-2 score drop: every frame
+// is packed edge to edge with oversized silhouettes, the hero ship is large
+// and firing, each shot shows a different game state (peak swarm, splitter
+// and darter escalation, the Warden boss duel, game over), and no banner
+// band ever hides the action.
 
 import { CORE, VIEW_H, VIEW_W } from './config.js';
+import { dropPowerup } from './powerups.js';
 import { spawnEnemy, startGame, update } from './world.js';
 
 const STEP = 1 / 60;
@@ -26,8 +31,6 @@ function nearestEnemy(world) {
   return best;
 }
 
-// One scripted frame: aim at the nearest enemy, hold fire, and strafe in a
-// slow orbit around the core so the ship reads as mid-manoeuvre.
 function scriptedFrame(world, tick) {
   const p = world.player;
   const target = nearestEnemy(world);
@@ -49,6 +52,7 @@ function stepScene(world, ticks) {
     update(world, scriptedFrame(world, i), STEP);
   }
   world.events.length = 0;
+  world.wardenSummons = 0;
 }
 
 function ringPositions(count, radius, offset = 0) {
@@ -67,37 +71,52 @@ function scatterEmbers(world, points) {
       y: point.y,
       vx: 0,
       vy: 0,
-      r: 6,
+      r: 9,
       life: 8,
       phase: world.rng.range(0, Math.PI * 2),
     });
   }
 }
 
-// A frozen explosion burst so the still frame keeps its mid-action energy.
+// A frozen explosion: additive sparks, rotating debris shards and a double
+// shockwave, so the still frame keeps its mid-action energy.
 function addBurst(world, x, y, color) {
-  for (let i = 0; i < 24; i++) {
+  for (let i = 0; i < 30; i++) {
     const a = world.rng.angle();
-    const v = world.rng.range(50, 260);
-    const life = world.rng.range(0.35, 0.7);
+    const v = world.rng.range(60, 320);
+    const life = world.rng.range(0.35, 0.75);
     world.particles.push({
-      x: x + Math.cos(a) * world.rng.range(0, 26),
-      y: y + Math.sin(a) * world.rng.range(0, 26),
+      x: x + Math.cos(a) * world.rng.range(0, 34),
+      y: y + Math.sin(a) * world.rng.range(0, 34),
       vx: Math.cos(a) * v,
       vy: Math.sin(a) * v,
       life,
-      maxLife: 0.75,
-      size: world.rng.range(2.4, 5),
+      maxLife: 0.8,
+      size: world.rng.range(2.8, 5.6),
       color,
       drag: 3.2,
     });
   }
-  world.shockwaves.push({ x, y, r: 30, alpha: 0.8, color, grow: 240 });
+  for (let i = 0; i < 7; i++) {
+    const a = world.rng.angle();
+    const life = world.rng.range(0.45, 0.85);
+    world.shards.push({
+      x: x + Math.cos(a) * world.rng.range(6, 30),
+      y: y + Math.sin(a) * world.rng.range(6, 30),
+      vx: Math.cos(a) * world.rng.range(50, 170),
+      vy: Math.sin(a) * world.rng.range(50, 170),
+      rot: world.rng.angle(),
+      spin: world.rng.range(-8, 8),
+      size: world.rng.range(6, 12),
+      life,
+      maxLife: life,
+      color,
+    });
+  }
+  world.shockwaves.push({ x, y, r: 36, alpha: 0.85, color, grow: 280 });
+  world.shockwaves.push({ x, y, r: 18, alpha: 0.6, color: '#ffffff', grow: 210 });
 }
 
-// Freeze every staged enemy mid-portal-free so silhouettes render at full size,
-// except any left with spawnT set on purpose to show the spawn rings. Also
-// clears hit-flash so no enemy renders white in the still.
 function settleEnemies(world) {
   for (const e of world.enemies) {
     e.spawnT = 0;
@@ -105,16 +124,18 @@ function settleEnemies(world) {
   }
 }
 
-// Drop leftover shockwaves and particles from the stepping phase so only the
-// deliberately composed bursts appear in the frozen frame.
 function clearSteppingFx(world) {
   world.shockwaves = [];
   world.particles = [];
+  world.shards = [];
+  world.popups = [];
+  world.bullets = [];
+  world.enemyBullets = [];
 }
 
-// Place the ship for the frozen frame and put a short bullet stream in
-// flight toward a target point, so the shot reads as active combat.
-function composeShip(world, x, y, targetX, targetY) {
+// Place the ship for the frozen frame and put bullet streams in flight
+// toward a target: one stream, or three fanned streams while SPREAD runs.
+function composeShip(world, x, y, targetX, targetY, spread = false) {
   const p = world.player;
   p.x = x;
   p.y = y;
@@ -122,212 +143,312 @@ function composeShip(world, x, y, targetX, targetY) {
   p.vy = 0;
   p.angle = Math.atan2(targetY - y, targetX - x);
   p.muzzle = 0.05;
-  p.trail = [];
-  const dx = targetX - x;
-  const dy = targetY - y;
-  const len = Math.hypot(dx, dy) || 1;
-  for (let i = 0; i < 6; i++) {
-    const d = 52 + i * 42;
-    world.bullets.push({
-      x: x + (dx / len) * d,
-      y: y + (dy / len) * d,
-      vx: (dx / len) * 820,
-      vy: (dy / len) * 820,
-      r: 5,
-      life: 0.8,
-    });
+  p.trail = [
+    { x: x - Math.cos(p.angle) * 30, y: y - Math.sin(p.angle) * 30, life: 0.22 },
+    { x: x - Math.cos(p.angle) * 52, y: y - Math.sin(p.angle) * 52, life: 0.12 },
+  ];
+  const streams = spread ? [-0.13, 0, 0.13] : [0];
+  for (const offset of streams) {
+    const a = p.angle + offset;
+    for (let i = 0; i < 7; i++) {
+      const d = 56 + i * 44;
+      world.bullets.push({
+        x: x + Math.cos(a) * d,
+        y: y + Math.sin(a) * d,
+        vx: Math.cos(a) * 880,
+        vy: Math.sin(a) * 880,
+        r: 6,
+        life: 0.8,
+      });
+    }
   }
 }
 
-function stagePlay(world) {
-  startGame(world);
-  world.wave = 4;
-  world.waveReached = 4;
-  world.wavePhase = 'fighting';
-  world.spawnQueue = [];
-  world.score = 12480;
-  world.comboCount = 11;
-  world.multiplier = 6;
-  world.comboTimer = 2.2;
-  world.player.lives = 3;
-  world.core.integrity = 76;
-  world.player.x = CORE.x - 210;
-  world.player.y = CORE.y + 105;
-
-  for (const at of ringPositions(7, 275, 0.35)) spawnEnemy(world, 'mite', at);
-  spawnEnemy(world, 'weaver', { x: CORE.x + 250, y: CORE.y - 200 });
-  spawnEnemy(world, 'weaver', { x: CORE.x - 300, y: CORE.y - 160 });
-  spawnEnemy(world, 'brute', { x: CORE.x + 235, y: CORE.y + 150 });
-  spawnEnemy(world, 'mite', { x: CORE.x + 90, y: CORE.y - 245 });
-  spawnEnemy(world, 'mite', { x: CORE.x - 120, y: CORE.y - 230 });
-  scatterEmbers(world, [
-    { x: CORE.x - 130, y: CORE.y + 70 },
-    { x: CORE.x - 95, y: CORE.y + 105 },
-    { x: CORE.x + 140, y: CORE.y - 90 },
-    { x: CORE.x + 70, y: CORE.y + 185 },
-  ]);
-
-  stepScene(world, 38);
-
-  // Compose the frozen cover frame: ship low-left firing a dense stream into
-  // the cracked brute, a guard-ring kill bursting above the core, hostiles
-  // filling every side, and a spawn portal at the right edge.
-  world.popups = [];
-  world.bullets = [];
-  clearSteppingFx(world);
-  const brute = world.enemies.find((e) => e.type === 'brute') ?? spawnEnemy(world, 'brute', { x: CORE.x + 235, y: CORE.y + 150 });
-  brute.hp = 3;
-  spawnEnemy(world, 'mite', { x: CORE.x + 330, y: CORE.y - 60 });
-  spawnEnemy(world, 'mite', { x: CORE.x - 60, y: CORE.y + 228 });
-  spawnEnemy(world, 'weaver', { x: CORE.x - 330, y: CORE.y + 130 });
-  const portal = spawnEnemy(world, 'darter', { x: CORE.x + 450, y: CORE.y + 35 });
-  portal.spawnT = 0.3;
-  composeShip(world, CORE.x - 225, CORE.y + 90, brute.x, brute.y);
-  addBurst(world, CORE.x + 95, CORE.y - 130, '#ff3860');
-  addBurst(world, CORE.x - 280, CORE.y - 120, '#b26bff');
-  scatterEmbers(world, [
-    { x: CORE.x - 155, y: CORE.y + 140 },
-    { x: CORE.x - 115, y: CORE.y + 115 },
-    { x: CORE.x + 130, y: CORE.y + 205 },
-    { x: CORE.x + 40, y: CORE.y - 170 },
-  ]);
-  settleEnemies(world);
-  portal.spawnT = 0.3;
-  world.score = 12480;
-  world.multiplier = 6;
-  world.maxMultiplier = 6;
-  world.comboCount = 11;
-  world.comboTimer = 2.2;
-  world.player.lives = 3;
-  world.core.integrity = 76;
-  world.popups.push({ x: CORE.x + 110, y: CORE.y - 175, text: '+540', color: '#ffe9a8', size: 26, life: 0.85, maxLife: 0.9 });
-  world.popups.push({ x: CORE.x + 110, y: CORE.y - 140, text: 'CORE GUARD!', color: '#39e6d4', size: 18, life: 0.85, maxLife: 0.9 });
-  world.popups.push({ x: CORE.x - 285, y: CORE.y - 165, text: '+540', color: '#ffe9a8', size: 22, life: 0.75, maxLife: 0.9 });
-  world.popups.push({ x: brute.x, y: brute.y - 52, text: '+300', color: '#ffe9a8', size: 20, life: 0.8, maxLife: 0.9 });
+function popup(world, x, y, text, color, size) {
+  world.popups.push({ x, y, text, color, size, life: 0.85, maxLife: 0.95 });
 }
 
-function stageWave(world) {
+function stageCover(world) {
   startGame(world);
-  world.wave = 7;
-  world.waveReached = 7;
+  world.wave = 8;
+  world.waveReached = 8;
   world.wavePhase = 'fighting';
-  world.spawnQueue = ['mite', 'darter', 'weaver', 'mite', 'brute'];
-  world.score = 28940;
-  world.comboCount = 9;
-  world.multiplier = 5;
-  world.comboTimer = 1.9;
-  world.player.lives = 2;
-  world.core.integrity = 41;
-  world.player.x = CORE.x + 230;
-  world.player.y = CORE.y + 145;
+  world.spawnQueue = ['mite', 'weaver', 'brute'];
+  world.score = 41280;
+  world.comboCount = 15;
+  world.multiplier = 8;
+  world.comboTimer = 2.3;
+  world.player.lives = 3;
+  world.core.integrity = 58;
+  world.player.x = CORE.x - 260;
+  world.player.y = CORE.y + 125;
 
-  for (const at of ringPositions(8, 300, 0.12)) spawnEnemy(world, 'mite', at);
-  spawnEnemy(world, 'weaver', { x: CORE.x - 275, y: CORE.y - 185 });
-  spawnEnemy(world, 'weaver', { x: CORE.x + 330, y: CORE.y - 70 });
-  spawnEnemy(world, 'brute', { x: CORE.x - 235, y: CORE.y + 175 });
-  spawnEnemy(world, 'brute', { x: CORE.x + 185, y: CORE.y - 230 });
-  const darter = spawnEnemy(world, 'darter', { x: CORE.x - 350, y: CORE.y + 40 });
-  darter.mode = 'telegraph';
-  darter.modeTimer = 0.4;
-  darter.aimX = world.player.x;
-  darter.aimY = world.player.y;
-  spawnEnemy(world, 'darter', { x: CORE.x + 320, y: CORE.y + 205 });
-  spawnEnemy(world, 'mite', { x: CORE.x - 90, y: CORE.y + 240 });
+  for (const at of ringPositions(10, 330, 0.3)) spawnEnemy(world, 'mite', at);
+  spawnEnemy(world, 'weaver', { x: CORE.x + 265, y: CORE.y - 215 });
+  spawnEnemy(world, 'weaver', { x: CORE.x - 315, y: CORE.y - 175 });
+  spawnEnemy(world, 'weaver', { x: CORE.x + 390, y: CORE.y + 40 });
+  spawnEnemy(world, 'brute', { x: CORE.x + 255, y: CORE.y + 155 });
+  spawnEnemy(world, 'brute', { x: CORE.x - 365, y: CORE.y - 205 });
+  spawnEnemy(world, 'splitter', { x: CORE.x - 370, y: CORE.y + 150 });
+  spawnEnemy(world, 'darter', { x: CORE.x + 120, y: CORE.y - 265 });
+  spawnEnemy(world, 'mite', { x: CORE.x + 105, y: CORE.y - 150 });
+  spawnEnemy(world, 'mite', { x: CORE.x - 130, y: CORE.y - 140 });
   scatterEmbers(world, [
-    { x: CORE.x + 95, y: CORE.y + 115 },
-    { x: CORE.x - 150, y: CORE.y - 55 },
-    { x: CORE.x + 45, y: CORE.y - 160 },
-    { x: CORE.x - 60, y: CORE.y + 190 },
+    { x: CORE.x - 150, y: CORE.y + 80 },
+    { x: CORE.x - 110, y: CORE.y + 115 },
+    { x: CORE.x + 150, y: CORE.y - 100 },
+    { x: CORE.x + 80, y: CORE.y + 195 },
   ]);
 
   stepScene(world, 36);
 
-  // Compose the frozen frame: the WAVE 7 banner band over a packed arena,
-  // ship right of the core firing up into a brute, a darter telegraph locked
-  // onto the ship, and the core down to 41%.
-  world.popups = [];
-  world.bullets = [];
+  // Frozen cover: the lantern-ship big at lower-left, shield bubble up,
+  // triple SPREAD streams chewing a cracked brute, a guard-ring kill
+  // bursting above the core, every enemy kind on screen, power-up orbs
+  // waiting at the edges.
   clearSteppingFx(world);
-  const brute = world.enemies.find((e) => e.type === 'brute' && e.y < CORE.y) ?? spawnEnemy(world, 'brute', { x: CORE.x + 185, y: CORE.y - 230 });
-  brute.hp = 5;
-  composeShip(world, CORE.x + 250, CORE.y + 120, brute.x, brute.y);
-  addBurst(world, CORE.x - 215, CORE.y + 35, '#b26bff');
-  addBurst(world, CORE.x + 60, CORE.y + 150, '#ff3860');
+  const brute = world.enemies.find((e) => e.type === 'brute' && e.x > CORE.x) ?? spawnEnemy(world, 'brute', { x: CORE.x + 255, y: CORE.y + 155 });
+  brute.hp = 3;
+  spawnEnemy(world, 'mite', { x: CORE.x + 345, y: CORE.y - 80 });
+  spawnEnemy(world, 'mite', { x: CORE.x - 70, y: CORE.y + 240 });
+  spawnEnemy(world, 'splitter', { x: CORE.x + 430, y: CORE.y - 190 });
+  const portal = spawnEnemy(world, 'darter', { x: CORE.x + 465, y: CORE.y + 30 });
+  world.player.spreadT = 9;
+  world.player.shieldT = 20;
+  composeShip(world, CORE.x - 255, CORE.y + 115, brute.x, brute.y, true);
+  addBurst(world, CORE.x + 100, CORE.y - 145, '#ff3860');
+  addBurst(world, CORE.x - 295, CORE.y - 130, '#b26bff');
+  addBurst(world, brute.x - 30, brute.y - 40, '#e63b2e');
+  dropPowerup(world, CORE.x - 460, CORE.y - 55, 'rapid');
+  dropPowerup(world, CORE.x + 470, CORE.y + 150, 'shield');
+  scatterEmbers(world, [
+    { x: CORE.x - 165, y: CORE.y + 150 },
+    { x: CORE.x - 120, y: CORE.y + 125 },
+    { x: CORE.x + 140, y: CORE.y + 215 },
+    { x: CORE.x + 45, y: CORE.y - 180 },
+    { x: CORE.x - 220, y: CORE.y + 60 },
+  ]);
   settleEnemies(world);
-  world.wavePhase = 'banner';
-  world.bannerTimer = 1.35;
-  world.score = 28940;
-  world.multiplier = 5;
-  world.maxMultiplier = 6;
-  world.comboCount = 9;
-  world.comboTimer = 1.9;
-  world.player.lives = 2;
-  world.core.integrity = 41;
-  const telegraph = world.enemies.find((e) => e.type === 'darter')
-    ?? spawnEnemy(world, 'darter', { x: CORE.x - 350, y: CORE.y + 30 });
-  telegraph.mode = 'telegraph';
-  telegraph.modeTimer = 0.4;
-  telegraph.aimX = world.player.x;
-  telegraph.aimY = world.player.y;
-  world.popups.push({ x: CORE.x - 215, y: CORE.y - 8, text: '+450', color: '#ffe9a8', size: 24, life: 0.8, maxLife: 0.9 });
-  world.popups.push({ x: CORE.x + 75, y: CORE.y + 195, text: '+250', color: '#ffe9a8', size: 21, life: 0.75, maxLife: 0.9 });
-}
-
-function stageEmber(world) {
-  startGame(world);
-  world.wave = 5;
-  world.waveReached = 5;
-  world.wavePhase = 'fighting';
-  world.spawnQueue = [];
-  world.score = 19760;
-  world.comboCount = 15;
-  world.multiplier = 8;
-  world.comboTimer = 2.4;
-  world.player.lives = 3;
-  world.core.integrity = 63;
-  world.player.x = CORE.x - 150;
-  world.player.y = CORE.y + 130;
-
-  for (const at of ringPositions(6, 290, 0.7)) spawnEnemy(world, 'mite', at);
-  spawnEnemy(world, 'weaver', { x: CORE.x + 290, y: CORE.y - 150 });
-  spawnEnemy(world, 'brute', { x: CORE.x + 210, y: CORE.y + 185 });
-  spawnEnemy(world, 'darter', { x: CORE.x - 320, y: CORE.y - 120 });
-
-  stepScene(world, 34);
-
-  // Compose the frozen frame: a brute has just shattered at ×8, its embers
-  // stream into the ship, and the repair beam mends the core.
-  world.popups = [];
-  world.bullets = [];
-  world.embers = [];
-  clearSteppingFx(world);
-  composeShip(world, CORE.x - 165, CORE.y + 120, CORE.x + 215, CORE.y + 180);
-  addBurst(world, CORE.x + 215, CORE.y + 180, '#e63b2e');
-  addBurst(world, CORE.x + 215, CORE.y + 180, '#ffd76a');
-  const stream = [
-    { x: CORE.x + 150, y: CORE.y + 165 },
-    { x: CORE.x + 85, y: CORE.y + 150 },
-    { x: CORE.x + 15, y: CORE.y + 140 },
-    { x: CORE.x - 55, y: CORE.y + 132 },
-    { x: CORE.x - 115, y: CORE.y + 126 },
-    { x: CORE.x + 250, y: CORE.y + 120 },
-    { x: CORE.x + 185, y: CORE.y + 225 },
-    { x: CORE.x - 210, y: CORE.y + 60 },
-  ];
-  scatterEmbers(world, stream);
-  settleEnemies(world);
-  world.repairBeam = 0.55;
-  world.score = 19760;
+  portal.spawnT = 0.3;
+  world.score = 41280;
   world.multiplier = 8;
   world.maxMultiplier = 8;
   world.comboCount = 15;
-  world.comboTimer = 2.4;
+  world.comboTimer = 2.3;
   world.player.lives = 3;
-  world.core.integrity = 63;
-  world.popups.push({ x: CORE.x + 215, y: CORE.y + 115, text: '+2,400', color: '#ffe9a8', size: 30, life: 0.85, maxLife: 0.9 });
-  world.popups.push({ x: CORE.x - 165, y: CORE.y + 65, text: 'COMBO ×8!', color: '#ffe27a', size: 26, life: 0.85, maxLife: 0.9 });
-  world.popups.push({ x: CORE.x, y: CORE.y - 78, text: '+1 CORE', color: '#39e6d4', size: 22, life: 0.85, maxLife: 0.9 });
-  world.popups.push({ x: CORE.x - 60, y: CORE.y + 100, text: '+120', color: '#ffc44d', size: 18, life: 0.75, maxLife: 0.9 });
+  world.core.integrity = 58;
+  popup(world, CORE.x + 125, CORE.y - 150, '+720', '#ffe9a8', 30);
+  popup(world, CORE.x + 125, CORE.y - 116, 'CORE GUARD!', '#39e6d4', 20);
+  popup(world, brute.x, brute.y - 66, '+2,400', '#ffe9a8', 32);
+  popup(world, CORE.x - 255, CORE.y + 55, 'COMBO ×8!', '#ffe27a', 28);
+  popup(world, CORE.x - 295, CORE.y - 175, '+540', '#ffe9a8', 24);
+}
+
+function stageWave(world) {
+  startGame(world);
+  world.wave = 6;
+  world.waveReached = 6;
+  world.wavePhase = 'fighting';
+  world.spawnQueue = ['mite', 'darter', 'splitter', 'brute'];
+  world.score = 26750;
+  world.comboCount = 11;
+  world.multiplier = 6;
+  world.comboTimer = 2.0;
+  world.player.lives = 2;
+  world.core.integrity = 71;
+  world.player.x = CORE.x + 275;
+  world.player.y = CORE.y + 155;
+
+  for (const at of ringPositions(9, 320, 0.15)) spawnEnemy(world, 'mite', at);
+  spawnEnemy(world, 'weaver', { x: CORE.x - 285, y: CORE.y - 195 });
+  spawnEnemy(world, 'weaver', { x: CORE.x + 340, y: CORE.y - 80 });
+  spawnEnemy(world, 'brute', { x: CORE.x - 335, y: CORE.y + 155 });
+  spawnEnemy(world, 'brute', { x: CORE.x + 365, y: CORE.y - 150 });
+  spawnEnemy(world, 'splitter', { x: CORE.x - 150, y: CORE.y + 200 });
+  const darterA = spawnEnemy(world, 'darter', { x: CORE.x - 435, y: CORE.y - 85 });
+  darterA.mode = 'telegraph';
+  darterA.modeTimer = 0.4;
+  darterA.aimX = world.player.x;
+  darterA.aimY = world.player.y;
+  const darterB = spawnEnemy(world, 'darter', { x: CORE.x + 270, y: CORE.y - 258 });
+  darterB.mode = 'telegraph';
+  darterB.modeTimer = 0.4;
+  darterB.aimX = CORE.x;
+  darterB.aimY = CORE.y;
+  scatterEmbers(world, [
+    { x: CORE.x + 100, y: CORE.y + 120 },
+    { x: CORE.x - 155, y: CORE.y - 60 },
+    { x: CORE.x + 50, y: CORE.y - 170 },
+    { x: CORE.x - 65, y: CORE.y + 200 },
+  ]);
+
+  stepScene(world, 34);
+
+  // Frozen escalation: a splitter bursting into three mites at lower-left,
+  // two darter telegraphs locking the ship and the core, RAPID fire chewing
+  // the upper brute, no banner hiding the arena.
+  clearSteppingFx(world);
+  const brute = world.enemies.find((e) => e.type === 'brute' && e.y < CORE.y) ?? spawnEnemy(world, 'brute', { x: CORE.x + 365, y: CORE.y - 150 });
+  brute.hp = 5;
+  world.player.rapidT = 8;
+  composeShip(world, CORE.x + 265, CORE.y + 140, brute.x, brute.y, false);
+  // Splitter burst: three newborn mites around the green flash.
+  const splitAt = { x: CORE.x - 150, y: CORE.y + 200 };
+  addBurst(world, splitAt.x, splitAt.y, '#a6e22e');
+  for (const [ox, oy] of [[-58, -30], [52, -42], [4, 58]]) {
+    const child = spawnEnemy(world, 'mite', { x: splitAt.x + ox, y: splitAt.y + oy });
+    child.spawnT = 0.1;
+  }
+  addBurst(world, CORE.x - 220, CORE.y + 30, '#b26bff');
+  addBurst(world, brute.x - 20, brute.y + 30, '#e63b2e');
+  dropPowerup(world, CORE.x - 400, CORE.y - 150, 'spread');
+  scatterEmbers(world, [
+    { x: CORE.x + 120, y: CORE.y + 205 },
+    { x: CORE.x - 60, y: CORE.y + 250 },
+    { x: CORE.x + 310, y: CORE.y - 160 },
+  ]);
+  settleEnemies(world);
+  for (const child of world.enemies) {
+    if (Math.hypot(child.x - splitAt.x, child.y - splitAt.y) < 80 && child.type === 'mite') child.spawnT = 0.1;
+  }
+  const telegraphs = world.enemies.filter((e) => e.type === 'darter');
+  if (telegraphs.length === 0) {
+    const d = spawnEnemy(world, 'darter', { x: CORE.x - 365, y: CORE.y + 30 });
+    d.mode = 'telegraph';
+    d.modeTimer = 0.4;
+    d.aimX = world.player.x;
+    d.aimY = world.player.y;
+  } else {
+    for (const d of telegraphs) {
+      d.mode = 'telegraph';
+      d.modeTimer = 0.4;
+    }
+    telegraphs[0].aimX = world.player.x;
+    telegraphs[0].aimY = world.player.y;
+    if (telegraphs[1]) {
+      telegraphs[1].aimX = CORE.x;
+      telegraphs[1].aimY = CORE.y;
+    }
+  }
+  world.wavePhase = 'fighting';
+  world.score = 26750;
+  world.multiplier = 6;
+  world.maxMultiplier = 6;
+  world.comboCount = 11;
+  world.comboTimer = 2.0;
+  world.player.lives = 2;
+  world.core.integrity = 71;
+  popup(world, splitAt.x, splitAt.y - 62, 'SPLIT!', '#a6e22e', 26);
+  popup(world, splitAt.x, splitAt.y - 96, '+960', '#ffe9a8', 26);
+  popup(world, CORE.x - 220, CORE.y - 12, '+540', '#ffe9a8', 26);
+  popup(world, brute.x, brute.y + 68, '+300', '#ffe9a8', 24);
+}
+
+function stageBoss(world) {
+  startGame(world);
+  world.wave = 10;
+  world.waveReached = 10;
+  world.wavePhase = 'fighting';
+  world.spawnQueue = ['mite', 'weaver', 'mite'];
+  world.score = 88400;
+  world.comboCount = 13;
+  world.multiplier = 7;
+  world.comboTimer = 2.1;
+  world.player.lives = 2;
+  world.core.integrity = 44;
+  world.player.x = CORE.x - 300;
+  world.player.y = CORE.y + 175;
+
+  const warden = spawnEnemy(world, 'warden');
+  warden.x = CORE.x + 360;
+  warden.y = CORE.y - 110;
+  warden.orbitAngle = Math.atan2(warden.y - CORE.y, warden.x - CORE.x);
+  for (const at of ringPositions(6, 300, 0.5)) spawnEnemy(world, 'mite', at);
+  spawnEnemy(world, 'weaver', { x: CORE.x - 435, y: CORE.y - 35 });
+  spawnEnemy(world, 'weaver', { x: CORE.x + 120, y: CORE.y + 240 });
+  spawnEnemy(world, 'brute', { x: CORE.x - 405, y: CORE.y - 115 });
+  spawnEnemy(world, 'darter', { x: CORE.x + 450, y: CORE.y + 120 });
+  scatterEmbers(world, [
+    { x: CORE.x - 140, y: CORE.y + 90 },
+    { x: CORE.x + 90, y: CORE.y - 150 },
+    { x: CORE.x - 60, y: CORE.y + 210 },
+  ]);
+
+  stepScene(world, 30);
+
+  // Frozen boss duel: the Warden huge at upper-right inside its own radial
+  // bullet ring, an aimed fan crossing toward the shielded ship, SPREAD
+  // streams answering, the Warden HP bar carrying the stakes.
+  clearSteppingFx(world);
+  const boss = world.enemies.find((e) => e.type === 'warden') ?? spawnEnemy(world, 'warden');
+  boss.x = CORE.x + 360;
+  boss.y = CORE.y - 110;
+  boss.orbitAngle = Math.atan2(boss.y - CORE.y, boss.x - CORE.x);
+  boss.hp = Math.round(boss.maxHp * 0.62);
+  boss.enraged = false;
+  world.player.spreadT = 10;
+  world.player.shieldT = 18;
+  composeShip(world, CORE.x - 320, CORE.y + 230, boss.x, boss.y, true);
+  // Extend the streams so they visibly reach the Warden across the arena.
+  for (const offset of [-0.13, 0, 0.13]) {
+    const a = world.player.angle + offset;
+    for (let i = 0; i < 6; i++) {
+      const d = 400 + i * 46;
+      world.bullets.push({
+        x: world.player.x + Math.cos(a) * d,
+        y: world.player.y + Math.sin(a) * d,
+        vx: Math.cos(a) * 880,
+        vy: Math.sin(a) * 880,
+        r: 6,
+        life: 0.8,
+      });
+    }
+  }
+  // Radial ring mid-flight plus an aimed fan at the ship.
+  for (let i = 0; i < 12; i++) {
+    const a = 0.4 + (i * Math.PI * 2) / 12;
+    world.enemyBullets.push({
+      x: boss.x + Math.cos(a) * 150,
+      y: boss.y + Math.sin(a) * 150,
+      vx: Math.cos(a) * 250,
+      vy: Math.sin(a) * 250,
+      r: 8,
+      life: 3.5,
+    });
+  }
+  const aim = Math.atan2(world.player.y - boss.y, world.player.x - boss.x);
+  for (const [offset, dist] of [[-0.16, 300], [0, 360], [0.16, 300], [0, 470]]) {
+    world.enemyBullets.push({
+      x: boss.x + Math.cos(aim + offset) * dist,
+      y: boss.y + Math.sin(aim + offset) * dist,
+      vx: Math.cos(aim + offset) * 288,
+      vy: Math.sin(aim + offset) * 288,
+      r: 8,
+      life: 3.5,
+    });
+  }
+  addBurst(world, boss.x - 95, boss.y + 60, '#ff8c1a');
+  addBurst(world, CORE.x - 155, CORE.y - 55, '#ff3860');
+  dropPowerup(world, CORE.x - 475, CORE.y + 95, 'rapid');
+  scatterEmbers(world, [
+    { x: CORE.x - 180, y: CORE.y + 210 },
+    { x: CORE.x + 40, y: CORE.y + 130 },
+    { x: CORE.x - 90, y: CORE.y - 190 },
+    { x: CORE.x + 210, y: CORE.y + 230 },
+  ]);
+  settleEnemies(world);
+  boss.spawnT = 0;
+  world.score = 88400;
+  world.multiplier = 7;
+  world.maxMultiplier = 8;
+  world.comboCount = 13;
+  world.comboTimer = 2.1;
+  world.player.lives = 2;
+  world.core.integrity = 44;
+  popup(world, boss.x - 60, boss.y + 105, '+900', '#ffe9a8', 28);
+  popup(world, CORE.x - 155, CORE.y - 100, '+630', '#ffe9a8', 26);
+  popup(world, CORE.x - 155, CORE.y - 68, 'CORE GUARD!', '#39e6d4', 19);
+  popup(world, world.player.x, world.player.y - 58, 'SHIELD UP', '#7dff6a', 20);
 }
 
 function stageTitle(world) {
@@ -335,9 +456,7 @@ function stageTitle(world) {
   world.best = Math.max(world.best, 18450);
   stepScene(world, 30);
   world.state = 'title';
-  // Park the ship left of the core, clear of the controls text, and pick a
-  // moment where the blinking start prompt is on.
-  world.player.x = CORE.x - 245;
+  world.player.x = CORE.x - 250;
   world.player.y = CORE.y + 25;
   world.player.angle = -0.35;
   world.player.trail = [];
@@ -346,51 +465,49 @@ function stageTitle(world) {
 
 function stageOver(world) {
   startGame(world);
-  world.wave = 11;
-  world.waveReached = 11;
+  world.wave = 12;
+  world.waveReached = 12;
   world.wavePhase = 'fighting';
   world.spawnQueue = [];
-  world.score = 63480;
+  world.score = 96750;
   world.player.x = CORE.x - 180;
   world.player.y = CORE.y + 130;
-  // Survivors ring the panel so the battlefield still reads behind it.
-  spawnEnemy(world, 'mite', { x: CORE.x - 470, y: CORE.y - 230 });
-  spawnEnemy(world, 'mite', { x: CORE.x + 460, y: CORE.y - 210 });
-  spawnEnemy(world, 'weaver', { x: CORE.x - 490, y: CORE.y + 60 });
-  spawnEnemy(world, 'weaver', { x: CORE.x + 485, y: CORE.y + 90 });
-  spawnEnemy(world, 'brute', { x: CORE.x - 430, y: CORE.y + 240 });
-  spawnEnemy(world, 'brute', { x: CORE.x + 440, y: CORE.y + 250 });
-  spawnEnemy(world, 'darter', { x: CORE.x - 200, y: CORE.y - 285 });
-  spawnEnemy(world, 'mite', { x: CORE.x + 210, y: CORE.y - 280 });
+  spawnEnemy(world, 'mite', { x: CORE.x - 480, y: CORE.y - 235 });
+  spawnEnemy(world, 'mite', { x: CORE.x + 470, y: CORE.y - 215 });
+  spawnEnemy(world, 'weaver', { x: CORE.x - 500, y: CORE.y + 60 });
+  spawnEnemy(world, 'weaver', { x: CORE.x + 495, y: CORE.y + 90 });
+  spawnEnemy(world, 'brute', { x: CORE.x - 440, y: CORE.y + 245 });
+  spawnEnemy(world, 'brute', { x: CORE.x + 450, y: CORE.y + 255 });
+  spawnEnemy(world, 'splitter', { x: CORE.x - 305, y: CORE.y - 255 });
+  spawnEnemy(world, 'darter', { x: CORE.x + 220, y: CORE.y - 285 });
   stepScene(world, 30);
   clearSteppingFx(world);
   world.state = 'over';
-  world.finalScore = 63480;
-  world.score = 63480;
-  world.waveReached = 11;
-  world.best = 63480;
-  world.kills = 148;
+  world.finalScore = 96750;
+  world.score = 96750;
+  world.waveReached = 12;
+  world.best = 96750;
+  world.kills = 186;
+  world.wardensFelled = 2;
   world.maxMultiplier = 8;
   world.core.integrity = 0;
   world.player.lives = 0;
-  world.popups = [];
-  world.bullets = [];
   settleEnemies(world);
-  addBurst(world, CORE.x - 400, CORE.y - 190, '#ff3860');
-  addBurst(world, CORE.x + 410, CORE.y + 200, '#e63b2e');
+  addBurst(world, CORE.x - 410, CORE.y - 195, '#ff3860');
+  addBurst(world, CORE.x + 420, CORE.y + 205, '#e63b2e');
   scatterEmbers(world, [
-    { x: CORE.x - 460, y: CORE.y - 120 },
-    { x: CORE.x + 470, y: CORE.y - 60 },
-    { x: CORE.x - 300, y: CORE.y + 270 },
-    { x: CORE.x + 320, y: CORE.y + 275 },
+    { x: CORE.x - 470, y: CORE.y - 120 },
+    { x: CORE.x + 480, y: CORE.y - 60 },
+    { x: CORE.x - 310, y: CORE.y + 275 },
+    { x: CORE.x + 330, y: CORE.y + 280 },
   ]);
   world.time = 0.9; // blink phase where the play-again prompt is visible
 }
 
 export function stageShot(world, shot) {
-  if (shot === 'play') stagePlay(world);
-  else if (shot === 'wave') stageWave(world);
-  else if (shot === 'ember') stageEmber(world);
+  if (shot === 'cover' || shot === 'play') stageCover(world);
+  else if (shot === 'wave' || shot === 'ember') stageWave(world);
+  else if (shot === 'boss') stageBoss(world);
   else if (shot === 'over') stageOver(world);
   else stageTitle(world);
   world.shake = 0;

@@ -109,4 +109,26 @@ export const sound = {
     tone({ type: 'sine', from: 523, dur: 0.09, vol: 0.3 });
     tone({ type: 'sine', from: 784, dur: 0.14, vol: 0.3, delay: 0.07 });
   },
+  powerup() {
+    tone({ type: 'sine', from: 587, dur: 0.09, vol: 0.32 });
+    tone({ type: 'sine', from: 880, dur: 0.1, vol: 0.32, delay: 0.07 });
+    tone({ type: 'sine', from: 1175, dur: 0.16, vol: 0.32, delay: 0.14 });
+  },
+  shieldHit() {
+    tone({ type: 'triangle', from: 740, to: 420, dur: 0.16, vol: 0.4 });
+    noise({ dur: 0.12, vol: 0.25, lowpass: 1600 });
+  },
+  bossIn() {
+    tone({ type: 'sawtooth', from: 98, to: 65, dur: 0.5, vol: 0.45 });
+    tone({ type: 'sawtooth', from: 147, to: 98, dur: 0.5, vol: 0.3, delay: 0.08 });
+  },
+  bossFire() {
+    tone({ type: 'square', from: 340, to: 180, dur: 0.09, vol: 0.14 });
+  },
+  bossDown() {
+    noise({ dur: 0.6, vol: 0.65, lowpass: 700 });
+    tone({ type: 'sine', from: 220, to: 40, dur: 0.55, vol: 0.55 });
+    tone({ type: 'triangle', from: 523, dur: 0.14, vol: 0.3, delay: 0.3 });
+    tone({ type: 'triangle', from: 784, dur: 0.2, vol: 0.3, delay: 0.42 });
+  },
 };
