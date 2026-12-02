@@ -6,9 +6,14 @@
 // HUD: score top-center, wave top-left, ship pips top-right, combo under
 // the score, power-up pills and the Warden HP bar beneath them, core bar
 // along the bottom.
+//
+// Round 4 adds the blue stinger chevron with its aim-line telegraph, the
+// violet NOVA shockwave ring, a combo timer bar under the multiplier pill
+// (the risk clock, readable at a glance), Warden gun-port wind-up flares
+// before each radial ring, and an opening controls hint.
 
 import { activeWarden } from './boss.js';
-import { COLORS, CORE, FONT, POWERUPS, VIEW_H, VIEW_W } from './config.js';
+import { COLORS, COMBO, CORE, FONT, POWERUPS, VIEW_H, VIEW_W, WARDEN } from './config.js';
 import { activePowerupLabels } from './powerups.js';
 
 function text(ctx, value, x, y, size, color, align = 'center', weight = 800) {
@@ -412,12 +417,26 @@ function drawWarden(ctx, world, e) {
   ctx.strokeStyle = 'rgba(255,255,255,0.55)';
   ctx.lineWidth = 2.4;
   ctx.stroke();
-  // Eight gun ports around the rim.
+  // Eight gun ports around the rim. In the last beat before a radial ring
+  // fires they flare white-hot and a faint ring expands off the hull, so
+  // the burst is always announced before it arrives.
+  const windup = e.spawnT <= 0 && e.radialTimer <= WARDEN.radialWindup;
+  const windupFrac = windup ? 1 - e.radialTimer / WARDEN.radialWindup : 0;
+  if (windup) {
+    ctx.save();
+    ctx.globalAlpha = 0.2 + 0.55 * windupFrac;
+    ctx.strokeStyle = COLORS.enemyBullet;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, r + 14 + windupFrac * 52, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
   for (let i = 0; i < 8; i++) {
     const a = world.time * 0.35 + e.phase + (i * Math.PI * 2) / 8;
-    ctx.fillStyle = enraged ? '#ffe27a' : COLORS.enemyBullet;
+    ctx.fillStyle = windup ? '#ffffff' : enraged ? '#ffe27a' : COLORS.enemyBullet;
     ctx.beginPath();
-    ctx.arc(e.x + Math.cos(a) * r * 0.86, e.y + Math.sin(a) * r * 0.86, 6.5, 0, Math.PI * 2);
+    ctx.arc(e.x + Math.cos(a) * r * 0.86, e.y + Math.sin(a) * r * 0.86, 6.5 + windupFrac * 3.5, 0, Math.PI * 2);
     ctx.fill();
   }
   // Burning eye at the centre.
@@ -567,6 +586,79 @@ function drawEnemy(ctx, world, e) {
     ctx.fill();
     const frac = Math.max(0, e.hp / e.maxHp);
     ctx.strokeStyle = '#d8ffb0';
+    ctx.lineWidth = 4.5;
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, r + 9, -Math.PI / 2, -Math.PI / 2 + frac * Math.PI * 2);
+    ctx.stroke();
+  } else if (e.type === 'stinger') {
+    // Blue chevron sniper: while it telegraphs, a dashed aim line and a
+    // reticle mark exactly where its bullet will go, and the charge glow
+    // at its nose swells until the shot breaks.
+    if (e.mode === 'telegraph') {
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = 'rgba(56, 182, 255, 0.95)';
+      ctx.lineWidth = 2.6;
+      ctx.setLineDash([8, 6]);
+      ctx.beginPath();
+      ctx.moveTo(e.x, e.y);
+      ctx.lineTo(e.aimX, e.aimY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(e.aimX, e.aimY, 14, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(e.aimX - 20, e.aimY);
+      ctx.lineTo(e.aimX - 7, e.aimY);
+      ctx.moveTo(e.aimX + 7, e.aimY);
+      ctx.lineTo(e.aimX + 20, e.aimY);
+      ctx.moveTo(e.aimX, e.aimY - 20);
+      ctx.lineTo(e.aimX, e.aimY - 7);
+      ctx.moveTo(e.aimX, e.aimY + 7);
+      ctx.lineTo(e.aimX, e.aimY + 20);
+      ctx.stroke();
+      ctx.shadowBlur = 16;
+    }
+    const dir = e.mode === 'telegraph' ? Math.atan2(e.aimY - e.y, e.aimX - e.x) : facing;
+    ctx.save();
+    ctx.translate(e.x, e.y);
+    ctx.rotate(dir);
+    ctx.beginPath();
+    ctx.moveTo(r + 11, 0);
+    ctx.lineTo(-r * 0.5, -r);
+    ctx.lineTo(-r * 0.12, 0);
+    ctx.lineTo(-r * 0.5, r);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = flash ? '#ffffff' : e.dark;
+    ctx.beginPath();
+    ctx.moveTo(r * 0.55, 0);
+    ctx.lineTo(-r * 0.3, -r * 0.55);
+    ctx.lineTo(-r * 0.08, 0);
+    ctx.lineTo(-r * 0.3, r * 0.55);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(r * 0.28, 0, r * 0.15, 0, Math.PI * 2);
+    ctx.fill();
+    if (e.mode === 'telegraph') {
+      const charge = 1 - Math.max(0, e.modeTimer) / 0.55;
+      const glow = ctx.createRadialGradient(r + 8, 0, 1, r + 8, 0, 8 + charge * 13);
+      glow.addColorStop(0, 'rgba(255,255,255,0.95)');
+      glow.addColorStop(0.5, 'rgba(56,182,255,0.75)');
+      glow.addColorStop(1, 'rgba(56,182,255,0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(r + 8, 0, 8 + charge * 13, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    const frac = Math.max(0, e.hp / e.maxHp);
+    ctx.strokeStyle = '#a8dcff';
     ctx.lineWidth = 4.5;
     ctx.beginPath();
     ctx.arc(e.x, e.y, r + 9, -Math.PI / 2, -Math.PI / 2 + frac * Math.PI * 2);
@@ -738,6 +830,39 @@ function drawEnemyBullets(ctx, world) {
   ctx.restore();
 }
 
+// The NOVA shockwave: a thick violet ring with a white-hot leading edge
+// and a faint wash behind it, expanding from the ship until it spends
+// itself at full reach.
+function drawNovas(ctx, world) {
+  for (const nova of world.novas) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = Math.max(0, nova.alpha);
+    const wash = ctx.createRadialGradient(nova.x, nova.y, Math.max(1, nova.r * 0.5), nova.x, nova.y, nova.r);
+    wash.addColorStop(0, 'rgba(199,146,255,0)');
+    wash.addColorStop(0.82, 'rgba(199,146,255,0.22)');
+    wash.addColorStop(1, 'rgba(199,146,255,0)');
+    ctx.fillStyle = wash;
+    ctx.beginPath();
+    ctx.arc(nova.x, nova.y, nova.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowColor = '#c792ff';
+    ctx.shadowBlur = 24;
+    ctx.strokeStyle = '#e3c8ff';
+    ctx.lineWidth = 6.5;
+    ctx.beginPath();
+    ctx.arc(nova.x, nova.y, nova.r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(nova.x, nova.y, Math.max(1, nova.r - 5), 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
 function drawRepairBeam(ctx, world) {
   if (world.repairBeam <= 0) return;
   const p = world.player;
@@ -830,7 +955,7 @@ function drawWardenBar(ctx, world, scorePanelBottom) {
   const by = scorePanelBottom + 38;
   const frac = Math.max(0, warden.hp / warden.maxHp);
   hudPanel(ctx, bx - 14, by - 30, barW + 28, 58);
-  glowText(ctx, warden.enraged ? 'WARDEN OF THE VOID — ENRAGED' : 'WARDEN OF THE VOID', VIEW_W / 2, by - 14, 19, warden.enraged ? COLORS.danger : '#ffb03a', 'rgba(255,120,40,0.8)');
+  glowText(ctx, warden.enraged ? 'WARDEN OF THE VOID — PHASE 2 ENRAGED' : 'WARDEN OF THE VOID', VIEW_W / 2, by - 14, 19, warden.enraged ? COLORS.danger : '#ffb03a', 'rgba(255,120,40,0.8)');
   ctx.save();
   ctx.fillStyle = 'rgba(10, 14, 30, 0.92)';
   ctx.strokeStyle = 'rgba(255, 160, 80, 0.65)';
@@ -861,7 +986,7 @@ function drawHud(ctx, world) {
   text(ctx, `HOSTILES ${remaining}`, 38, 104, 17, COLORS.cyan, 'left', 800);
 
   const labels = activePowerupLabels(world);
-  const scoreH = (world.multiplier > 1 ? 118 : 92) + (labels.length > 0 ? 30 : 0);
+  const scoreH = (world.multiplier > 1 ? 130 : 92) + (labels.length > 0 ? 30 : 0);
   hudPanel(ctx, VIEW_W / 2 - 195, 12, 390, scoreH);
   text(ctx, 'SCORE', VIEW_W / 2, 32, 18, COLORS.textDim, 'center', 800);
   glowText(ctx, world.score.toLocaleString('en-US'), VIEW_W / 2, 68, 50, '#ffe9a8', 'rgba(255,160,50,0.65)');
@@ -880,7 +1005,24 @@ function drawHud(ctx, world) {
     ctx.stroke();
     ctx.restore();
     glowText(ctx, label, VIEW_W / 2, pillY + 17, 25, COLORS.coreHot, 'rgba(255,140,50,0.8)');
-    pillY += 38;
+    // Combo clock: the bar drains as the chain window closes, so the
+    // risk of pushing for one more kill is readable at a glance.
+    const frac = Math.max(0, Math.min(1, world.comboTimer / COMBO.window));
+    const barW = labelW - 28;
+    const bx = VIEW_W / 2 - barW / 2;
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,255,255,0.16)';
+    ctx.beginPath();
+    ctx.roundRect(bx, pillY + 37, barW, 6, 3);
+    ctx.fill();
+    if (frac > 0) {
+      ctx.fillStyle = frac > 0.3 ? COLORS.coreHot : COLORS.danger;
+      ctx.beginPath();
+      ctx.roundRect(bx, pillY + 37, barW * frac, 6, 3);
+      ctx.fill();
+    }
+    ctx.restore();
+    pillY += 50;
   }
   if (labels.length > 0) {
     const joined = labels.map((l) => l.text).join('  ·  ');
@@ -965,7 +1107,7 @@ function drawBanner(ctx, world) {
   ctx.fillRect(0, bandY, VIEW_W, 3);
   ctx.fillRect(0, bandY + 93, VIEW_W, 3);
   glowText(ctx, boss ? `WAVE ${world.wave} — WARDEN INBOUND` : `WAVE ${world.wave}`, VIEW_W / 2, bandY + 34, boss ? 44 : 56, boss ? '#ffb3c2' : COLORS.text, boss ? 'rgba(255,56,96,0.9)' : 'rgba(255,150,60,0.85)');
-  const hint = boss ? 'SHATTER THE WARDEN · DODGE THE RINGS' : world.wave === 1 ? 'DEFEND THE CORE' : world.wave === 2 ? 'WEAVERS INBOUND' : world.wave === 3 ? 'BRUTES INBOUND' : world.wave === 4 ? 'DARTERS AND SPLITTERS INBOUND' : 'HOLD THE LINE';
+  const hint = boss ? 'SHATTER THE WARDEN · DODGE THE RINGS AND SPIRALS' : world.wave === 1 ? 'DEFEND THE CORE' : world.wave === 2 ? 'WEAVERS INBOUND' : world.wave === 3 ? 'BRUTES INBOUND' : world.wave === 4 ? 'DARTERS AND SPLITTERS INBOUND' : world.wave === 6 ? 'STINGERS INBOUND — THEY SHOOT THE CORE' : 'HOLD THE LINE';
   text(ctx, hint, VIEW_W / 2, bandY + 72, 21, COLORS.cyan, 'center', 800);
   ctx.restore();
 }
@@ -990,12 +1132,13 @@ function drawTitle(ctx, world) {
   text(ctx, 'THE LAST EMBER BURNS AT THE CENTER OF THE VOID', VIEW_W / 2, 214, 22, COLORS.cyan, 'center', 800);
   text(ctx, 'Pilot the lantern-ship. Shatter the shapes. Feed the fire.', VIEW_W / 2, 246, 19, COLORS.textDim, 'center', 600);
 
-  hudPanel(ctx, VIEW_W / 2 - 450, 446, 900, 152);
+  hudPanel(ctx, VIEW_W / 2 - 450, 446, 900, 178);
   const lines = [
     'WASD / ARROWS — FLY',
     'MOUSE — AIM      HOLD CLICK OR SPACE — FIRE',
     'CHAIN KILLS FOR ×8 · GUARD KILLS PAY BONUS · EMBERS MEND THE CORE',
-    'GRAB S / R / O ORBS FOR SPREAD, RAPID AND SHIELD · EVERY 5TH WAVE: THE WARDEN',
+    'GRAB S / R / O / N ORBS: SPREAD, RAPID, SHIELD, NOVA SHOCKWAVE',
+    'STINGERS SHOOT THE CORE FROM RANGE · EVERY 5TH WAVE: THE WARDEN',
     'P — PAUSE      R — RESTART',
   ];
   lines.forEach((line, i) => {
@@ -1008,6 +1151,30 @@ function drawTitle(ctx, world) {
   if (world.best > 0) {
     text(ctx, `BEST ${world.best.toLocaleString('en-US')}`, VIEW_W / 2, 684, 17, COLORS.textDim, 'center', 700);
   }
+}
+
+// The opening hint: for the first seconds of a run a pill above the core
+// bar states the controls and the objective in one line, then fades out
+// for good. One rule, learned in ten seconds.
+function drawHint(ctx, world) {
+  if (world.state !== 'playing' || world.hintT <= 0) return;
+  const alpha = Math.min(1, world.hintT / 1.4);
+  const label = 'WASD FLY · MOUSE AIM · HOLD CLICK TO FIRE — DEFEND THE CORE';
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.font = `800 19px ${FONT}`;
+  const w = ctx.measureText(label).width + 44;
+  const x = VIEW_W / 2 - w / 2;
+  const y = VIEW_H - 128;
+  ctx.fillStyle = COLORS.panel;
+  ctx.strokeStyle = COLORS.panelEdge;
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, 40, 20);
+  ctx.fill();
+  ctx.stroke();
+  text(ctx, label, VIEW_W / 2, y + 21, 19, COLORS.text, 'center', 800);
+  ctx.restore();
 }
 
 function drawPaused(ctx, world) {
@@ -1046,8 +1213,9 @@ function drawGameOver(ctx, world) {
   text(ctx, 'FINAL SCORE', VIEW_W / 2, py + 134, 19, COLORS.textDim, 'center', 800);
   glowText(ctx, world.finalScore.toLocaleString('en-US'), VIEW_W / 2, py + 180, 62, '#ffe9a8', 'rgba(255,160,50,0.85)');
   text(ctx, `WAVE REACHED ${world.waveReached}   ·   SHAPES SHATTERED ${world.kills}`, VIEW_W / 2, py + 230, 22, COLORS.text, 'center', 800);
-  text(ctx, `WARDENS FELLED ${world.wardensFelled}   ·   BEST COMBO ×${world.maxMultiplier}   ·   BEST ${world.best.toLocaleString('en-US')}`, VIEW_W / 2, py + 264, 20, COLORS.cyan, 'center', 700);
-  text(ctx, 'EMBERCORE', VIEW_W / 2, py + 302, 16, COLORS.textDim, 'center', 800);
+  text(ctx, `WARDENS FELLED ${world.wardensFelled}   ·   BEST COMBO ×${world.maxMultiplier}   ·   NOVAS UNLEASHED ${world.novasUsed}`, VIEW_W / 2, py + 264, 20, COLORS.cyan, 'center', 700);
+  text(ctx, `BEST ${world.best.toLocaleString('en-US')}`, VIEW_W / 2, py + 296, 17, COLORS.textDim, 'center', 800);
+  text(ctx, 'WASD FLY · MOUSE AIM · HOLD CLICK TO FIRE · DEFEND THE CORE', VIEW_W / 2, py + 324, 16, COLORS.textDim, 'center', 700);
   if (Math.sin(world.time * 3.2) > -0.25) {
     glowText(ctx, 'PRESS R OR CLICK TO PLAY AGAIN', VIEW_W / 2, py + 356, 26, COLORS.coreHot, 'rgba(255,140,50,0.85)');
   }
@@ -1077,9 +1245,11 @@ export function draw(ctx, world) {
   drawEnemyBullets(ctx, world);
   drawBullets(ctx, world);
   if (world.state !== 'over') drawPlayer(ctx, world);
+  drawNovas(ctx, world);
   drawFx(ctx, world);
   drawDangerVignette(ctx, world);
   drawHud(ctx, world);
+  drawHint(ctx, world);
   drawBanner(ctx, world);
 
   if (world.state === 'paused') drawPaused(ctx, world);

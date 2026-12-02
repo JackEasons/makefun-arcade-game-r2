@@ -40,6 +40,8 @@ function drainEvents() {
     else if (event === 'bossIn') sound.bossIn();
     else if (event === 'bossFire') sound.bossFire();
     else if (event === 'bossDown') sound.bossDown();
+    else if (event === 'nova') sound.nova();
+    else if (event === 'stingerFire') sound.stingerFire();
   }
   world.events.length = 0;
 }

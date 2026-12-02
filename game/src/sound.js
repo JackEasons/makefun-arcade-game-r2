@@ -131,4 +131,14 @@ export const sound = {
     tone({ type: 'triangle', from: 523, dur: 0.14, vol: 0.3, delay: 0.3 });
     tone({ type: 'triangle', from: 784, dur: 0.2, vol: 0.3, delay: 0.42 });
   },
+  nova() {
+    // A rising charge snapped into a deep bloom: the shockwave breaking.
+    tone({ type: 'sawtooth', from: 180, to: 720, dur: 0.12, vol: 0.22 });
+    noise({ dur: 0.42, vol: 0.6, lowpass: 1400, delay: 0.08 });
+    tone({ type: 'sine', from: 320, to: 38, dur: 0.48, vol: 0.6, delay: 0.08 });
+    tone({ type: 'triangle', from: 1046, dur: 0.18, vol: 0.26, delay: 0.16 });
+  },
+  stingerFire() {
+    tone({ type: 'square', from: 1240, to: 640, dur: 0.08, vol: 0.13 });
+  },
 };

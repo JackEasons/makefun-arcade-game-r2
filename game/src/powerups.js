@@ -1,9 +1,12 @@
 // EMBERCORE power-ups: glowing letter orbs that drop from brutes, splitters,
 // the Warden and every fourteenth kill. SPREAD triples the lantern-ship's
 // streams, RAPID halves its fire interval, and the EMBER SHIELD absorbs one
-// hit inside a visible bubble. Each orb drifts, magnetises to the ship and
-// announces itself with a label popup, so the reward loop is readable in a
-// still screenshot as well as in play.
+// hit inside a visible bubble. Round 4 adds the NOVA orb: it fires the
+// moment it is grabbed, sending a shockwave out from the ship that damages
+// every shape it crosses and burns away enemy bullets (the wave itself is
+// simulated in world.js, which owns kills and scoring). Each orb drifts,
+// magnetises to the ship and announces itself with a label popup, so the
+// reward loop is readable in a still screenshot as well as in play.
 
 import { POWERUPS } from './config.js';
 
@@ -27,7 +30,7 @@ export function dropPowerup(world, x, y, forcedType = null) {
 
 export function maybeDropPowerup(world, enemy) {
   if (enemy.type === 'warden') {
-    dropPowerup(world, enemy.x - 40, enemy.y, 'spread');
+    dropPowerup(world, enemy.x - 40, enemy.y, 'nova');
     dropPowerup(world, enemy.x + 40, enemy.y, 'shield');
     return;
   }
@@ -50,9 +53,14 @@ export function applyPowerup(world, type) {
   if (type === 'spread') p.spreadT = POWERUPS.spreadTime;
   else if (type === 'rapid') p.rapidT = POWERUPS.rapidTime;
   else if (type === 'shield') p.shieldT = POWERUPS.shieldTime;
+  else if (type === 'nova') {
+    // The shockwave itself runs in world.js (it owns kills and scoring);
+    // queue it here so the pickup and the blast land in the same step.
+    world.novaPending = (world.novaPending ?? 0) + 1;
+  }
   world.popups.push({ x: p.x, y: p.y - 52, text: `${spec.label}!`, color: spec.color, size: 27, life: 1.05, maxLife: 1.05 });
   world.shockwaves.push({ x: p.x, y: p.y, r: 10, alpha: 0.9, color: spec.color, grow: 300 });
-  world.events.push('powerup');
+  world.events.push(type === 'nova' ? 'nova' : 'powerup');
 }
 
 export function updatePowerups(world, dt) {

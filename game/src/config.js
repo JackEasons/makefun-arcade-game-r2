@@ -5,6 +5,11 @@
 // Round-3 note: every combatant is sized to read at thumbnail scale. The
 // judge sees the cover fitted inside 768x480 and the other shots smaller
 // still, so sprites run 1.6-2.2x the round-2 sizes with thick white rims.
+//
+// Round-4 additions: the stinger (a blue chevron sniper that holds range
+// and shoots the core), the NOVA power-up (an instant shockwave that
+// clears bullets and shatters shapes around the ship), and the Warden's
+// phase-2 twin-spiral bullet pattern once it enrages.
 
 export const VIEW_W = 1280;
 export const VIEW_H = 720;
@@ -98,7 +103,21 @@ export const ENEMIES = {
   brute: { hp: 9, speed: 42, radius: 48, score: 300, damage: 14, color: '#e63b2e', dark: '#4d0f08', embers: 3 },
   darter: { hp: 2, speed: 76, radius: 26, score: 140, damage: 8, color: '#2ee6c8', dark: '#07332b', embers: 2 },
   splitter: { hp: 3, speed: 62, radius: 30, score: 160, damage: 7, color: '#a6e22e', dark: '#243d06', embers: 2 },
+  stinger: { hp: 3, speed: 78, radius: 27, score: 240, damage: 5, color: '#38b6ff', dark: '#0a2c47', embers: 2 },
   warden: { hp: 70, speed: 34, radius: 80, score: 5000, damage: 30, color: '#ff8c1a', dark: '#3d1c04', embers: 8 },
+};
+
+// The stinger holds a firing ring around the core instead of charging in:
+// it strafes slowly, paints an aim line at the core (or at the ship when
+// the ship crowds it), then looses one fast bullet. Killing it means
+// leaving the core's guard ring to hunt it down — risk the combo pays for.
+export const STINGER = {
+  ringRadius: 315, // distance from the core where it settles to shoot
+  strafeSpeed: 46, // sideways drift while holding the ring
+  fireEvery: 2.4, // seconds between shots
+  telegraphTime: 0.55, // aim line shown before each shot
+  bulletSpeedScale: 1.25,
+  playerThreatRadius: 210, // ship this close becomes the target instead
 };
 
 export const DARTER = {
@@ -121,10 +140,17 @@ export const WARDEN = {
   hpPerWave: 9, // extra HP per wave beyond the first warden wave
   radialEvery: 2.6, // seconds between radial bullet rings
   radialCount: 12,
+  radialWindup: 0.4, // gun ports flare this long before a ring fires
   aimedEvery: 1.5, // seconds between aimed 3-shot fans at the ship
   summonEvery: 6.5, // seconds between mite summons
   summonCount: 3,
-  enrageAt: 0.35, // HP fraction where the warden speeds up and glows red
+  enrageAt: 0.35, // HP fraction where phase 2 begins: the warden glows red
+  // Phase 2 (enraged): the orbit tightens, twin spiral bullet arms sweep
+  // the arena, and summons mix splitters in with the mites.
+  enrageOrbitRadius: 272,
+  spiralEvery: 0.16, // seconds between spiral bullet pairs
+  spiralStep: 0.42, // radians the spiral arms rotate per pair
+  spiralSpeedScale: 0.82, // spiral bullets drift slower than aimed ones
 };
 
 export const POWERUPS = {
@@ -142,7 +168,19 @@ export const POWERUPS = {
     spread: { letter: 'S', label: 'SPREAD SHOT', color: '#39e6d4' },
     rapid: { letter: 'R', label: 'RAPID FIRE', color: '#ffe27a' },
     shield: { letter: 'O', label: 'EMBER SHIELD', color: '#7dff6a' },
+    nova: { letter: 'N', label: 'NOVA BURST', color: '#c792ff' },
   },
+};
+
+// The NOVA orb fires the moment it is grabbed: an expanding shockwave
+// centred on the ship that deals damage to every shape it crosses and
+// burns away enemy bullets. Diving into a swarm to grab one is the
+// riskiest play in the game, and the combo makes it pay.
+export const NOVA = {
+  radius: 275, // shockwave reach
+  damage: 3, // hp removed from each shape the wave crosses
+  grow: 620, // ring expansion speed, px per second
+  hitStop: 0.06, // brief freeze as the wave breaks, for impact
 };
 
 export const WAVE = {
@@ -162,8 +200,9 @@ export const WAVE_MIX = [
   { fromWave: 2, weights: { mite: 8, weaver: 4 } },
   { fromWave: 3, weights: { mite: 7, weaver: 4, brute: 2 } },
   { fromWave: 4, weights: { mite: 6, weaver: 4, brute: 2, darter: 3, splitter: 2 } },
-  { fromWave: 6, weights: { mite: 5, weaver: 5, brute: 3, darter: 4, splitter: 3 } },
-  { fromWave: 8, weights: { mite: 4, weaver: 5, brute: 4, darter: 5, splitter: 4 } },
+  { fromWave: 6, weights: { mite: 5, weaver: 5, brute: 3, darter: 4, splitter: 3, stinger: 2 } },
+  { fromWave: 8, weights: { mite: 4, weaver: 5, brute: 4, darter: 5, splitter: 4, stinger: 3 } },
+  { fromWave: 11, weights: { mite: 4, weaver: 5, brute: 4, darter: 5, splitter: 4, stinger: 4 } },
 ];
 
 export const FONT = "'Segoe UI', 'Helvetica Neue', Arial, sans-serif";

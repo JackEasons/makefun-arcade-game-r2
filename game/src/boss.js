@@ -4,6 +4,12 @@
 // and summons mites. It is a normal enemy record with type 'warden' plus
 // boss timers, so bullets, scoring and rendering treat it uniformly; this
 // module owns its spawning and its attack patterns.
+//
+// Round 4 gives the fight a second phase: below 35% HP the Warden enrages
+// — its orbit tightens, twin spiral bullet arms sweep the arena, the
+// radial rings grow denser, and its summons mix splitters in with the
+// mites. Radial rings also telegraph now: the gun ports flare for a beat
+// before each ring fires, so every death near the boss has a visible cause.
 
 import { CORE, ENEMY_BULLET, WARDEN } from './config.js';
 
@@ -45,6 +51,8 @@ export function spawnWarden(world) {
     radialTimer: 1.6,
     aimedTimer: 2.2,
     summonTimer: 4.0,
+    spiralTimer: 0.3,
+    spiralAngle: 0,
     enraged: false,
   };
   world.enemies.push(warden);
@@ -57,7 +65,7 @@ export function activeWarden(world) {
   return world.enemies.find((e) => e.type === 'warden' && e.hp > 0) ?? null;
 }
 
-function fireEnemyBullet(world, x, y, angle, speedScale = 1) {
+export function fireEnemyBullet(world, x, y, angle, speedScale = 1) {
   world.enemyBullets.push({
     x,
     y,
@@ -87,20 +95,35 @@ export function wardenAimedFan(world, warden) {
   world.events.push('bossFire');
 }
 
+// Phase 2 only: two bullet arms opposite each other, rotating a fixed step
+// per pair, so the arena fills with a slow magenta spiral the ship has to
+// thread. The arms are emitted from the gun ports, never from the eye, so
+// the pattern's source is always readable.
+export function wardenSpiralPair(world, warden) {
+  warden.spiralAngle += WARDEN.spiralStep * warden.orbitDir;
+  for (const arm of [0, Math.PI]) {
+    const a = warden.spiralAngle + arm;
+    fireEnemyBullet(world, warden.x + Math.cos(a) * (warden.r + 6), warden.y + Math.sin(a) * (warden.r + 6), a, WARDEN.spiralSpeedScale);
+  }
+}
+
 export function updateWarden(world, warden, dt) {
   warden.hitFlash = Math.max(0, warden.hitFlash - dt);
   warden.spawnT = Math.max(0, warden.spawnT - dt);
   const hpFrac = warden.hp / warden.maxHp;
   if (!warden.enraged && hpFrac <= WARDEN.enrageAt) {
     warden.enraged = true;
+    warden.spiralAngle = world.rng.range(0, Math.PI * 2);
     world.popups.push({ x: warden.x, y: warden.y - warden.r - 26, text: 'WARDEN ENRAGED!', color: '#ff3860', size: 28, life: 1.1, maxLife: 1.1 });
+    world.shockwaves.push({ x: warden.x, y: warden.y, r: warden.r, alpha: 0.9, color: '#ff3860', grow: 420 });
     world.shake = Math.max(world.shake, 7);
     world.events.push('bossIn');
   }
   const pace = warden.enraged ? 1.55 : 1;
   warden.orbitAngle += WARDEN.orbitSpeed * warden.orbitDir * pace * dt;
   const breathe = Math.sin(world.time * 0.7 + warden.phase) * 26;
-  const radius = WARDEN.orbitRadius + breathe;
+  const orbitBase = warden.enraged ? WARDEN.enrageOrbitRadius : WARDEN.orbitRadius;
+  const radius = orbitBase + breathe;
   const targetX = CORE.x + Math.cos(warden.orbitAngle) * radius;
   const targetY = CORE.y + Math.sin(warden.orbitAngle) * radius;
   warden.vx = (targetX - warden.x) * 2.2;
@@ -118,10 +141,20 @@ export function updateWarden(world, warden, dt) {
     warden.aimedTimer = WARDEN.aimedEvery;
     wardenAimedFan(world, warden);
   }
+  if (warden.enraged) {
+    warden.spiralTimer -= dt;
+    if (warden.spiralTimer <= 0) {
+      warden.spiralTimer = WARDEN.spiralEvery;
+      wardenSpiralPair(world, warden);
+    }
+  }
   warden.summonTimer -= dt;
   if (warden.summonTimer <= 0) {
     warden.summonTimer = WARDEN.summonEvery;
     world.wardenSummons = (world.wardenSummons ?? 0) + WARDEN.summonCount;
+    // Phase 2 summons a splitter alongside the mites, so the duel keeps
+    // escalating instead of settling into a rhythm.
+    if (warden.enraged) world.wardenSplitterSummons = (world.wardenSplitterSummons ?? 0) + 1;
   }
 }
 

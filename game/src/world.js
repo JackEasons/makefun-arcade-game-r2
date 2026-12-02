@@ -1,12 +1,18 @@
-// EMBERCORE simulation: player lantern-ship, the Ember Core, six enemy
-// kinds (mite, weaver, brute, darter, splitter, warden), player and enemy
-// bullets, embers, power-ups, combo scoring, waves and particles. Boss
-// patterns live in boss.js, power-up drops in powerups.js, rendering in
-// render.js; this file only advances state. update() is called with a
-// fixed dt (1/60) from main.js so play and staged shots agree.
+// EMBERCORE simulation: player lantern-ship, the Ember Core, seven enemy
+// kinds (mite, weaver, brute, darter, splitter, stinger, warden), player
+// and enemy bullets, embers, power-ups, combo scoring, waves and
+// particles. Boss patterns live in boss.js, power-up drops in
+// powerups.js, rendering in render.js; this file only advances state.
+// update() is called with a fixed dt (1/60) from main.js so play and
+// staged shots agree.
+//
+// Round 4: the stinger sniper (holds a ring around the core and shoots
+// it), the NOVA shockwave, micro hit-stop on heavy kills so impacts land,
+// bullet knockback, and a seven-second controls hint at the start of
+// every run.
 
-import { activeWarden, isBossWave, spawnWarden, updateEnemyBullets, updateWarden } from './boss.js';
-import { BULLET, COLORS, COMBO, CORE, DARTER, EMBER, ENEMIES, ENEMY_BULLET, PLAYER, POWERUPS, SPLITTER, VIEW_H, VIEW_W, WAVE, WAVE_MIX } from './config.js';
+import { activeWarden, fireEnemyBullet, isBossWave, spawnWarden, updateEnemyBullets, updateWarden } from './boss.js';
+import { BULLET, COLORS, COMBO, CORE, DARTER, EMBER, ENEMIES, ENEMY_BULLET, NOVA, PLAYER, POWERUPS, SPLITTER, STINGER, VIEW_H, VIEW_W, WAVE, WAVE_MIX } from './config.js';
 import { maybeDropPowerup, tickPowerupTimers, updatePowerups } from './powerups.js';
 import { makeRng } from './random.js';
 
@@ -63,6 +69,7 @@ export function createWorld(seed) {
     popups: [],
     rings: [],
     shockwaves: [], // expanding kill rings drawn additively by the renderer
+    novas: [], // NOVA shockwave rings, simulated here, drawn by render.js
     stars: makeStars(rng),
     score: 0,
     best: loadBest(),
@@ -75,8 +82,13 @@ export function createWorld(seed) {
     emberBank: 0,
     kills: 0,
     wardensFelled: 0,
+    novasUsed: 0,
+    novaPending: 0, // NOVA orbs grabbed this step, fired by update()
     warden: null,
     wardenSummons: 0,
+    wardenSplitterSummons: 0,
+    hitStop: 0, // seconds of impact freeze left (heavy kills, NOVA)
+    hintT: 0, // seconds the opening controls hint stays on screen
     coreFlash: 0, // seconds of red edge-flash left after the core is hit
     repairBeam: 0, // seconds the ship-to-core repair beam stays visible
     wave: 1,
@@ -123,6 +135,7 @@ export function startGame(world) {
   world.popups = [];
   world.rings = [];
   world.shockwaves = [];
+  world.novas = [];
   world.score = 0;
   world.finalScore = 0;
   world.multiplier = 1;
@@ -132,8 +145,13 @@ export function startGame(world) {
   world.emberBank = 0;
   world.kills = 0;
   world.wardensFelled = 0;
+  world.novasUsed = 0;
+  world.novaPending = 0;
   world.warden = null;
   world.wardenSummons = 0;
+  world.wardenSplitterSummons = 0;
+  world.hitStop = 0;
+  world.hintT = 7;
   world.coreFlash = 0;
   world.repairBeam = 0;
   world.wave = 1;
@@ -208,12 +226,14 @@ export function spawnEnemy(world, type, at) {
     phase: world.rng.range(0, Math.PI * 2),
     hitFlash: 0,
     spawnT: 0.35, // portal-in: scales up from the spawn ring, still collidable
-    mode: 'stalk', // darter only: stalk | telegraph | dash | recover
+    mode: 'stalk', // darter: stalk | telegraph | dash | recover; stinger: hold | telegraph
     modeTimer: DARTER.stalkTime,
     dashVx: 0,
     dashVy: 0,
     aimX: 0,
     aimY: 0,
+    fireTimer: world.rng.range(1.4, 2.6), // stinger only: seconds to next shot
+    strafeDir: world.rng.chance(0.5) ? 1 : -1, // stinger only: ring drift
   };
   world.enemies.push(enemy);
   return enemy;
@@ -310,7 +330,10 @@ function registerKill(world, enemy) {
   burst(world, enemy.x, enemy.y, '#ffffff', 7, 170, 3);
   shardBurst(world, enemy);
   world.events.push('explosion');
-  if (enemy.type === 'brute') world.shake = Math.max(world.shake, 6);
+  if (enemy.type === 'brute') {
+    world.shake = Math.max(world.shake, 6);
+    world.hitStop = Math.max(world.hitStop, 0.045); // impact freeze: the kill lands
+  }
   if (enemy.type === 'splitter') {
     popup(world, enemy.x, enemy.y + enemy.r + 14, 'SPLIT!', '#a6e22e', 19);
     for (let i = 0; i < SPLITTER.children; i++) {
@@ -326,10 +349,37 @@ function registerKill(world, enemy) {
     world.wardensFelled += 1;
     world.warden = null;
     world.shake = Math.max(world.shake, 12);
+    world.hitStop = Math.max(world.hitStop, 0.12);
     popup(world, VIEW_W / 2, VIEW_H / 2 - 120, 'WARDEN SHATTERED!', '#ffe27a', 38);
     world.events.push('bossDown');
   }
   maybeDropPowerup(world, enemy);
+}
+
+// The NOVA shockwave: an expanding ring centred on the ship. Every shape
+// inside its reach takes NOVA.damage (kills score and split as usual, so a
+// splitter caught by the wave still bursts), and enemy bullets inside the
+// reach burn away. The ring visual lives in world.novas for the renderer.
+export function unleashNova(world) {
+  const p = world.player;
+  world.novasUsed += 1;
+  world.novas.push({ x: p.x, y: p.y, r: 20, alpha: 1 });
+  world.hitStop = Math.max(world.hitStop, NOVA.hitStop);
+  world.shake = Math.max(world.shake, 5);
+  world.enemyBullets = world.enemyBullets.filter(
+    (b) => Math.hypot(b.x - p.x, b.y - p.y) > NOVA.radius,
+  );
+  for (const e of world.enemies) {
+    if (e.hp <= 0) continue;
+    const d = Math.hypot(e.x - p.x, e.y - p.y);
+    if (d <= NOVA.radius + e.r) {
+      e.hp -= NOVA.damage;
+      e.hitFlash = 0.12;
+      burst(world, e.x, e.y, '#c792ff', 9, 230, 3.6);
+      if (e.hp <= 0) registerKill(world, e);
+    }
+  }
+  world.enemies = world.enemies.filter((e) => e.hp > 0);
 }
 
 function damageCore(world, enemy) {
@@ -396,6 +446,53 @@ function moveToward(enemy, tx, ty, speed, dt) {
   return len;
 }
 
+// The stinger never charges the core: it settles onto a firing ring around
+// it, strafes slowly, paints an aim line at the core (or at the ship when
+// the ship crowds it), then fires one fast bullet. The telegraph tracks
+// its target, so the line always tells the truth about where the shot goes.
+function updateStinger(world, enemy, dt) {
+  const core = world.core;
+  const player = world.player;
+  const dx = core.x - enemy.x;
+  const dy = core.y - enemy.y;
+  const dist = Math.hypot(dx, dy) || 1;
+  const playerDist = Math.hypot(player.x - enemy.x, player.y - enemy.y);
+  const target = playerDist < STINGER.playerThreatRadius ? player : core;
+
+  if (enemy.mode === 'telegraph') {
+    enemy.aimX = target.x;
+    enemy.aimY = target.y;
+    enemy.vx = 0;
+    enemy.vy = 0;
+    enemy.modeTimer -= dt;
+    if (enemy.modeTimer <= 0) {
+      const a = Math.atan2(enemy.aimY - enemy.y, enemy.aimX - enemy.x);
+      fireEnemyBullet(world, enemy.x + Math.cos(a) * (enemy.r + 5), enemy.y + Math.sin(a) * (enemy.r + 5), a, STINGER.bulletSpeedScale);
+      world.events.push('stingerFire');
+      enemy.mode = 'hold';
+      enemy.fireTimer = STINGER.fireEvery * world.rng.range(0.85, 1.2);
+    }
+    return;
+  }
+
+  // Hold the ring: radial correction toward ringRadius plus a slow
+  // tangential strafe, so the firing line keeps shifting.
+  const radial = Math.max(-enemy.speed, Math.min(enemy.speed, (dist - STINGER.ringRadius) * 1.7));
+  const ux = dx / dist;
+  const uy = dy / dist;
+  enemy.vx = ux * radial + -uy * enemy.strafeDir * STINGER.strafeSpeed;
+  enemy.vy = uy * radial + ux * enemy.strafeDir * STINGER.strafeSpeed;
+  enemy.x += enemy.vx * dt;
+  enemy.y += enemy.vy * dt;
+  enemy.fireTimer -= dt;
+  if (enemy.fireTimer <= 0 && dist < STINGER.ringRadius + 110) {
+    enemy.mode = 'telegraph';
+    enemy.modeTimer = STINGER.telegraphTime;
+    enemy.aimX = target.x;
+    enemy.aimY = target.y;
+  }
+}
+
 function updateEnemy(world, enemy, dt) {
   if (enemy.type === 'warden') {
     updateWarden(world, enemy, dt);
@@ -426,6 +523,8 @@ function updateEnemy(world, enemy, dt) {
     enemy.y += enemy.vy * dt;
   } else if (enemy.type === 'brute' || enemy.type === 'splitter') {
     moveToward(enemy, core.x, core.y, enemy.speed, dt);
+  } else if (enemy.type === 'stinger') {
+    updateStinger(world, enemy, dt);
   } else if (enemy.type === 'darter') {
     enemy.modeTimer -= dt;
     if (enemy.mode === 'stalk') {
@@ -547,7 +646,12 @@ function updateBullets(world, dt) {
       if (d <= e.r + b.r) {
         e.hp -= 1;
         e.hitFlash = 0.09;
-        burst(world, b.x, b.y, COLORS.bullet, 3, 130, 2.6);
+        // Knockback: light shapes shudder back under fire, brutes barely
+        // budge, the Warden never does — hits read at a glance.
+        const push = e.type === 'warden' ? 0 : e.type === 'brute' ? 2.5 : 6.5;
+        e.x += (b.vx / BULLET.speed) * push;
+        e.y += (b.vy / BULLET.speed) * push;
+        burst(world, b.x, b.y, COLORS.bullet, 5, 150, 2.8);
         world.events.push('hit');
         consumed = true;
         if (e.hp <= 0) registerKill(world, e);
@@ -644,6 +748,12 @@ function updateFx(world, dt) {
     wave.alpha -= dt * 2.4;
   }
   world.shockwaves = world.shockwaves.filter((w) => w.alpha > 0);
+
+  for (const nova of world.novas) {
+    nova.r += NOVA.grow * dt;
+    nova.alpha = Math.max(0, 1 - nova.r / NOVA.radius);
+  }
+  world.novas = world.novas.filter((n) => n.r < NOVA.radius + 30);
   world.coreFlash = Math.max(0, world.coreFlash - dt);
   world.repairBeam = Math.max(0, world.repairBeam - dt);
 
@@ -672,6 +782,15 @@ function onEnemyBulletHitsCore(world, bullet) {
 export function update(world, frame, dt) {
   world.time += dt;
 
+  // Impact freeze: heavy kills and the NOVA hold the simulation for a few
+  // hundredths of a second while particles keep drifting, so big moments
+  // land instead of scrolling past.
+  if (world.hitStop > 0 && world.state === 'playing') {
+    world.hitStop -= dt;
+    updateFx(world, dt);
+    return;
+  }
+
   if (world.state === 'title' || world.state === 'over') {
     updateFx(world, dt);
     if (world.state === 'over') {
@@ -695,6 +814,8 @@ export function update(world, frame, dt) {
     }
   }
 
+  world.hintT = Math.max(0, world.hintT - dt);
+
   updatePlayer(world, frame, dt);
   for (const e of world.enemies) updateEnemy(world, e, dt);
   while (world.wardenSummons > 0) {
@@ -705,10 +826,22 @@ export function update(world, frame, dt) {
       child.spawnT = 0.25;
     }
   }
+  while (world.wardenSplitterSummons > 0) {
+    world.wardenSplitterSummons -= 1;
+    const warden = activeWarden(world);
+    if (warden) {
+      const child = spawnEnemy(world, 'splitter', { x: warden.x + world.rng.range(-80, 80), y: warden.y + world.rng.range(-80, 80) });
+      child.spawnT = 0.25;
+    }
+  }
   updateBullets(world, dt);
   updateEnemyBullets(world, dt, onEnemyBulletHitsPlayer, onEnemyBulletHitsCore);
   updateEmbers(world, dt);
   updatePowerups(world, dt);
+  while (world.novaPending > 0) {
+    world.novaPending -= 1;
+    unleashNova(world);
+  }
 
   const stillAlive = [];
   for (const e of world.enemies) {
