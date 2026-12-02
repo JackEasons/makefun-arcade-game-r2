@@ -20,6 +20,10 @@ const ctx = canvas.getContext('2d');
 const world = createWorld(seedFromUrl(7));
 const input = createInput(canvas, VIEW_W, VIEW_H);
 
+// Debug handle for automated play-tests: lets a headless driver verify the
+// ship moves, fires, takes damage and restarts without pixel-guessing.
+window.__EMBERCORE__ = { world, startGame };
+
 function drainEvents() {
   for (const event of world.events) {
     if (event === 'shoot') sound.shoot();

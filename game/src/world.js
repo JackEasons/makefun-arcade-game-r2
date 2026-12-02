@@ -55,16 +55,20 @@ export function createWorld(seed) {
     particles: [],
     popups: [],
     rings: [],
+    shockwaves: [], // expanding kill rings drawn additively by the renderer
     stars: makeStars(rng),
     score: 0,
     best: loadBest(),
     finalScore: 0,
     waveReached: 0,
     multiplier: 1,
+    maxMultiplier: 1,
     comboCount: 0,
     comboTimer: 0,
     emberBank: 0,
     kills: 0,
+    coreFlash: 0, // seconds of red edge-flash left after the core is hit
+    repairBeam: 0, // seconds the ship-to-core repair beam stays visible
     wave: 1,
     wavePhase: 'banner', // banner | fighting
     bannerTimer: 0,
@@ -102,13 +106,17 @@ export function startGame(world) {
   world.particles = [];
   world.popups = [];
   world.rings = [];
+  world.shockwaves = [];
   world.score = 0;
   world.finalScore = 0;
   world.multiplier = 1;
+  world.maxMultiplier = 1;
   world.comboCount = 0;
   world.comboTimer = 0;
   world.emberBank = 0;
   world.kills = 0;
+  world.coreFlash = 0;
+  world.repairBeam = 0;
   world.wave = 1;
   world.waveReached = 1;
   world.shake = 0;
@@ -168,8 +176,10 @@ export function spawnEnemy(world, type, at) {
     score: spec.score,
     damage: spec.damage,
     color: spec.color,
+    dark: spec.dark,
     phase: world.rng.range(0, Math.PI * 2),
     hitFlash: 0,
+    spawnT: 0.35, // portal-in: scales up from the spawn ring, still collidable
     mode: 'stalk', // darter only: stalk | telegraph | dash | recover
     modeTimer: DARTER.stalkTime,
     dashVx: 0,
@@ -212,11 +222,24 @@ function resetCombo(world) {
 function registerKill(world, enemy) {
   world.kills += 1;
   world.comboCount += 1;
+  const previousMultiplier = world.multiplier;
   world.multiplier = Math.min(COMBO.maxMultiplier, 1 + Math.floor(world.comboCount / COMBO.killsPerStep));
+  world.maxMultiplier = Math.max(world.maxMultiplier, world.multiplier);
   world.comboTimer = COMBO.window;
-  const gained = enemy.score * world.multiplier;
+  if (world.multiplier > previousMultiplier) {
+    popup(world, world.player.x, world.player.y - 44, `COMBO ×${world.multiplier}!`, COLORS.coreHot, 26);
+  }
+  // Risk pays: a kill made while the shape is closing on the core earns the
+  // core-guard bonus on top of its base score.
+  const coreDist = Math.hypot(enemy.x - world.core.x, enemy.y - world.core.y);
+  const guarded = coreDist <= CORE.guardRadius;
+  const gained = (enemy.score + (guarded ? CORE.guardBonus : 0)) * world.multiplier;
   world.score += gained;
-  popup(world, enemy.x, enemy.y - enemy.r - 6, `+${gained}`, COLORS.playerBright, enemy.type === 'brute' ? 26 : 19);
+  popup(world, enemy.x, enemy.y - enemy.r - 8, `+${gained}`, COLORS.playerBright, enemy.type === 'brute' ? 30 : 22);
+  if (guarded) {
+    popup(world, enemy.x, enemy.y + enemy.r + 14, 'CORE GUARD!', COLORS.cyan, 17);
+  }
+  world.shockwaves.push({ x: enemy.x, y: enemy.y, r: 6, alpha: 0.85, color: enemy.color, grow: enemy.type === 'brute' ? 340 : 230 });
   const spec = ENEMIES[enemy.type];
   for (let i = 0; i < spec.embers; i++) {
     const a = world.rng.angle();
@@ -231,16 +254,19 @@ function registerKill(world, enemy) {
       phase: world.rng.range(0, Math.PI * 2),
     });
   }
-  burst(world, enemy.x, enemy.y, enemy.color, enemy.type === 'brute' ? 26 : 12, enemy.type === 'brute' ? 260 : 190, 3.4);
+  burst(world, enemy.x, enemy.y, enemy.color, enemy.type === 'brute' ? 34 : 16, enemy.type === 'brute' ? 300 : 220, 4.2);
+  burst(world, enemy.x, enemy.y, '#ffffff', 5, 150, 2.6);
   world.events.push('explosion');
-  if (enemy.type === 'brute') world.shake = Math.max(world.shake, 5);
+  if (enemy.type === 'brute') world.shake = Math.max(world.shake, 6);
 }
 
 function damageCore(world, enemy) {
   world.core.integrity = Math.max(0, world.core.integrity - enemy.damage);
-  burst(world, enemy.x, enemy.y, COLORS.coreEdge, 16, 220, 3.6);
-  popup(world, world.core.x, world.core.y - world.core.r - 18, `-${enemy.damage} CORE`, COLORS.danger, 22);
-  world.shake = Math.max(world.shake, 7);
+  burst(world, enemy.x, enemy.y, COLORS.coreEdge, 22, 260, 4.2);
+  world.shockwaves.push({ x: world.core.x, y: world.core.y, r: world.core.r, alpha: 0.9, color: COLORS.danger, grow: 300 });
+  popup(world, world.core.x, world.core.y - world.core.r - 22, `-${enemy.damage} CORE`, COLORS.danger, 26);
+  world.coreFlash = 0.45;
+  world.shake = Math.max(world.shake, 8);
   world.events.push('coreHit');
   resetCombo(world);
   if (world.core.integrity <= 0) endGame(world);
@@ -272,8 +298,9 @@ function endGame(world) {
     world.best = world.score;
     saveBest(world.best);
   }
-  burst(world, world.core.x, world.core.y, COLORS.coreMid, 40, 320, 4.5);
-  world.shake = Math.max(world.shake, 10);
+  burst(world, world.core.x, world.core.y, COLORS.coreMid, 55, 360, 5);
+  world.shockwaves.push({ x: world.core.x, y: world.core.y, r: 10, alpha: 1, color: COLORS.coreHot, grow: 420 });
+  world.shake = Math.max(world.shake, 11);
   world.events.push('gameOver');
 }
 
@@ -292,6 +319,7 @@ function updateEnemy(world, enemy, dt) {
   const core = world.core;
   const player = world.player;
   enemy.hitFlash = Math.max(0, enemy.hitFlash - dt);
+  enemy.spawnT = Math.max(0, enemy.spawnT - dt);
 
   if (enemy.type === 'mite') {
     const wobble = Math.sin(world.time * 3.1 + enemy.phase) * 26;
@@ -467,7 +495,8 @@ function updateEmbers(world, dt) {
         world.emberBank = 0;
         if (world.core.integrity < CORE.startIntegrity) {
           world.core.integrity = Math.min(CORE.startIntegrity, world.core.integrity + 1);
-          popup(world, world.core.x, world.core.y - world.core.r - 20, '+1 CORE', COLORS.cyan, 18);
+          world.repairBeam = 0.55;
+          popup(world, world.core.x, world.core.y - world.core.r - 24, '+1 CORE', COLORS.cyan, 21);
         }
       }
       burst(world, ember.x, ember.y, COLORS.ember, 4, 90, 2.4);
@@ -506,6 +535,14 @@ function updateFx(world, dt) {
     ring.alpha -= dt * 0.55;
   }
   world.rings = world.rings.filter((r) => r.alpha > 0);
+
+  for (const wave of world.shockwaves) {
+    wave.r += wave.grow * dt;
+    wave.alpha -= dt * 2.4;
+  }
+  world.shockwaves = world.shockwaves.filter((w) => w.alpha > 0);
+  world.coreFlash = Math.max(0, world.coreFlash - dt);
+  world.repairBeam = Math.max(0, world.repairBeam - dt);
 
   for (const star of world.stars) {
     star.y += 6 * star.depth * dt;
@@ -579,7 +616,8 @@ export function update(world, frame, dt) {
   if (world.wavePhase === 'fighting' && world.spawnQueue.length === 0 && world.enemies.length === 0) {
     const bonus = WAVE.clearBonusPerWave * world.wave;
     world.score += bonus;
-    popup(world, VIEW_W / 2, VIEW_H / 2 - 90, `WAVE ${world.wave} CLEAR  +${bonus}`, COLORS.cyan, 26);
+    popup(world, VIEW_W / 2, VIEW_H / 2 - 100, `WAVE ${world.wave} CLEAR  +${bonus}`, COLORS.cyan, 30);
+    world.shockwaves.push({ x: world.core.x, y: world.core.y, r: world.core.r + 6, alpha: 0.8, color: COLORS.cyan, grow: 260 });
     beginWave(world, world.wave + 1);
   }
 

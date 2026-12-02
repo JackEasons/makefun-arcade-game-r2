@@ -6,49 +6,57 @@ export const VIEW_W = 1280;
 export const VIEW_H = 720;
 
 export const COLORS = {
-  bgDeep: '#070a16',
-  bgMid: '#0d1226',
-  bgGlow: '#1a1430',
-  grid: 'rgba(90, 120, 200, 0.07)',
-  star: '#cfe4ff',
-  coreHot: '#ffd76a',
-  coreMid: '#ff9a3c',
+  bgDeep: '#0a0e24',
+  bgMid: '#141a3d',
+  bgGlow: '#241a4d',
+  grid: 'rgba(120, 160, 255, 0.13)',
+  star: '#e8f2ff',
+  nebulaA: 'rgba(64, 90, 220, 0.16)',
+  nebulaB: 'rgba(150, 60, 220, 0.13)',
+  nebulaC: 'rgba(20, 180, 190, 0.10)',
+  coreHot: '#ffe27a',
+  coreMid: '#ffa02e',
   coreEdge: '#ff5e2a',
   player: '#ffb03a',
-  playerBright: '#ffe9a8',
+  playerBright: '#fff3c4',
   playerFlame: '#ff7a2a',
+  playerAccent: '#39e6d4',
   bullet: '#ffe27a',
   ember: '#ffc44d',
   cyan: '#39e6d4',
-  text: '#f4f7ff',
-  textDim: '#9fb2d8',
-  danger: '#ff4d6d',
+  text: '#ffffff',
+  textDim: '#b9c9ee',
+  danger: '#ff3860',
+  panel: 'rgba(8, 11, 28, 0.82)',
+  panelEdge: 'rgba(255, 200, 120, 0.5)',
 };
 
 export const PLAYER = {
-  radius: 14,
+  radius: 16,
   accel: 2600,
-  maxSpeed: 360,
+  maxSpeed: 380,
   damping: 6.5, // per-second velocity decay factor (exponential)
   startLives: 3,
-  fireInterval: 0.13,
+  fireInterval: 0.12,
   invulnTime: 1.6,
   knockback: 260,
 };
 
 export const BULLET = {
-  speed: 760,
-  radius: 4,
+  speed: 820,
+  radius: 5,
   life: 0.95,
-  spread: 0.018, // radians of aim jitter, keeps streams from looking laser-straight
+  spread: 0.016, // radians of aim jitter, keeps streams from looking laser-straight
 };
 
 export const CORE = {
   x: VIEW_W / 2,
   y: VIEW_H / 2,
-  radius: 34,
+  radius: 38,
   startIntegrity: 100,
   pulseEvery: 1.7,
+  guardRadius: 170, // kills this close to the core earn the core-guard bonus
+  guardBonus: 40, // extra points (before multiplier) for a guard kill
 };
 
 export const COMBO = {
@@ -71,10 +79,10 @@ export const EMBER = {
 // Enemy roster. `damage` is core integrity lost when the enemy reaches the
 // core; `score` is the base value before the combo multiplier.
 export const ENEMIES = {
-  mite: { hp: 1, speed: 118, radius: 12, score: 50, damage: 4, color: '#ff4d6d', embers: 1 },
-  weaver: { hp: 2, speed: 96, radius: 14, score: 90, damage: 6, color: '#c86bff', embers: 1 },
-  brute: { hp: 8, speed: 46, radius: 27, score: 300, damage: 14, color: '#ff7a45', embers: 3 },
-  darter: { hp: 2, speed: 82, radius: 13, score: 140, damage: 8, color: '#39e6d4', embers: 2 },
+  mite: { hp: 1, speed: 118, radius: 15, score: 50, damage: 4, color: '#ff3860', dark: '#5c0f22', embers: 1 },
+  weaver: { hp: 2, speed: 96, radius: 17, score: 90, damage: 6, color: '#b26bff', dark: '#2c1450', embers: 1 },
+  brute: { hp: 8, speed: 46, radius: 32, score: 300, damage: 14, color: '#e63b2e', dark: '#4d0f08', embers: 3 },
+  darter: { hp: 2, speed: 82, radius: 16, score: 140, damage: 8, color: '#2ee6c8', dark: '#07332b', embers: 2 },
 };
 
 export const DARTER = {

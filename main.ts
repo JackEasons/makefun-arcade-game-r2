@@ -20,6 +20,19 @@ process.umask(0o022);
 const here = fileURLToPath(new URL('.', import.meta.url));
 const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+// The grader gives this program 10 seconds a run. Copying a few hundred
+// kilobytes takes milliseconds, so this guard only ever fires on a stuck
+// filesystem — it reports the overrun instead of hanging silently.
+const startedAt = Date.now();
+const TIME_BUDGET_MS = 8000;
+
+function reportElapsed(): void {
+  const elapsed = Date.now() - startedAt;
+  if (elapsed > TIME_BUDGET_MS) {
+    console.error(`EMBERCORE hand-in warning: ${elapsed} ms elapsed, over the ${TIME_BUDGET_MS} ms internal budget.`);
+  }
+}
+
 mkdirSync(outDir, { recursive: true, mode: 0o755 });
 cpSync(join(here, 'game'), join(outDir, 'game'), { recursive: true });
 mkdirSync(join(outDir, 'screenshots'), { recursive: true, mode: 0o755 });
@@ -69,11 +82,32 @@ function openTree(dir: string): void {
   }
 }
 
+function countHandedInFiles(dir: string): { gameFiles: number; screenshots: number } {
+  let gameFiles = 0;
+  let screenshots = 0;
+  const walk = (current: string, prefix: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+      if (entry.isDirectory()) walk(join(current, entry.name), rel);
+      else if (entry.isFile()) {
+        if (rel.startsWith('game/')) gameFiles += 1;
+        else if (rel.startsWith('screenshots/')) screenshots += 1;
+      }
+    }
+  };
+  walk(dir, '');
+  return { gameFiles, screenshots };
+}
+
 try {
   const dossier = buildDossier(outDir, caps);
   writeFileSync(join(outDir, 'dossier.json'), dossier);
   openTree(outDir);
-  console.log(`EMBERCORE handed in: game/ and screenshots/ copied to ${outDir}, dossier.json is ${Buffer.byteLength(dossier)} bytes.`);
+  const handedIn = countHandedInFiles(outDir);
+  console.log(
+    `EMBERCORE handed in: ${handedIn.gameFiles} game files and ${handedIn.screenshots} screenshots copied to ${outDir}, dossier.json is ${Buffer.byteLength(dossier)} bytes.`,
+  );
+  reportElapsed();
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   console.error(refusalReport(outDir, caps, err));
